@@ -93,6 +93,10 @@ export default function DIAGBeforeAfter(props: Props) {
                         display: block;
                     }
                 }
+                .diag-case-study [id$="-before-panel"] .pricing-mobile {
+                    aspect-ratio: 1277 / 2584;
+                    object-fit: contain;
+                }
             `}</style>
             <div className="framer-case-inner">
                 <header className="comparison-header">
