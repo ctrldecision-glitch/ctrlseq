@@ -20,15 +20,15 @@ export default function App() {
                 <Narrative />
                 <Inspection />
                 <Verdict />
-                <DiagnosticOrbit />
                 <Methodology />
-                <Yourecieve />
+                <DiagnosticOrbit />
                 <BeforeAfter
                     beforeDesktop="/images/Desktop before-pricing.svg"
                     beforeMobile="/images/Mobile before-pricing.png"
                     afterDesktop="/images/Desktop after-pricing.svg"
                     afterMobile="/images/Mobile after-pricing.svg"
                 />
+                <Yourecieve />
                 <Price intakeUrl={import.meta.env.VITE_INTAKE_URL} />
             </main>
             <Footer emailUrl={import.meta.env.VITE_EMAIL_URL} />
