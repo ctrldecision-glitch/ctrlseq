@@ -1,3 +1,4 @@
+
 import React from "react"
 import Navbar from "./components/Navbar"
 import Hero from "./components/Hero"
@@ -10,8 +11,13 @@ import Yourecieve from "./components/Yourecieve"
 import BeforeAfter from "./components/BeforeAfter"
 import Price from "./components/Price"
 import Footer from "./components/Footer"
+import Intake from "./Intake"
 
 export default function App() {
+    if (window.location.pathname.replace(/\/+$/, "") === "/intake") {
+        return <Intake />
+    }
+
     return (
         <>
             <Navbar />
@@ -26,7 +32,7 @@ export default function App() {
                     beforeDesktop="/images/Desktop before-pricing.svg"
                     beforeMobile="/images/Mobile before-pricing.png"
                     afterDesktop="/images/Desktop after-pricing.svg"
-                    afterMobile="/images/Mobile after-pricing.png"
+                    afterMobile="/images/Mobile after-pricing.svg"
                 />
                 <Yourecieve />
                 <Price intakeUrl={import.meta.env.VITE_INTAKE_URL} />
