@@ -26,7 +26,7 @@ export default function App() {
                     beforeDesktop="/images/Desktop before-pricing.svg"
                     beforeMobile="/images/Mobile before-pricing.png"
                     afterDesktop="/images/Desktop after-pricing.svg"
-                    afterMobile="/images/Mobile after-pricing.svg"
+                    afterMobile="/images/Mobile after-pricing.png"
                 />
                 <Yourecieve />
                 <Price intakeUrl={import.meta.env.VITE_INTAKE_URL} />
