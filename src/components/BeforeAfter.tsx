@@ -97,6 +97,21 @@ export default function DIAGBeforeAfter(props: Props) {
                     aspect-ratio: 1277 / 2584;
                     object-fit: contain;
                 }
+                @container (max-width: 767px) {
+                    .diag-case-study [id$="-after-panel"] .pricing-mobile {
+                        width: calc(100% + 48px);
+                        max-width: none;
+                        margin-inline: -24px;
+                        aspect-ratio: 375.2 / 1182.2626;
+                        object-fit: contain;
+                    }
+                }
+                @container (max-width: 359px) {
+                    .diag-case-study [id$="-after-panel"] .pricing-mobile {
+                        width: calc(100% + 40px);
+                        margin-inline: -20px;
+                    }
+                }
             `}</style>
             <div className="framer-case-inner">
                 <header className="comparison-header">
