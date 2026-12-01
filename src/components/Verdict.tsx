@@ -1,5 +1,4 @@
 import * as React from "react"
-import { RenderTarget } from "framer"
 
 type VerdictProps = { style?: React.CSSProperties; animate?: boolean }
 
@@ -123,18 +122,11 @@ const verdictCss = `
 @media(prefers-reduced-motion:reduce){.diag-verdict [data-verdict-beat],.diag-verdict [data-verdict-pending]{opacity:1!important;transform:none!important;transition:none!important}}
 `
 
-// @framerSupportedLayoutWidth any
-// @framerSupportedLayoutHeight auto
-// @framerIntrinsicWidth 1440
-// @framerIntrinsicHeight 800
 export default function DIAGVerdict(props: VerdictProps) {
     return (
         <VerdictSection
             {...props}
-            animate={
-                RenderTarget.current() !== RenderTarget.canvas &&
-                props.animate !== false
-            }
+            animate={props.animate !== false}
         />
     )
 }

@@ -1,10 +1,5 @@
 import * as React from "react"
 
-// @framerSupportedLayoutWidth any
-// @framerSupportedLayoutHeight auto
-// @framerIntrinsicWidth 1440
-// @framerIntrinsicHeight 78
-
 type Props = {
     style?: React.CSSProperties
 }
@@ -25,12 +20,9 @@ const logoSvg = `<svg width="931" height="134" viewBox="0 0 931 134" fill="none"
 </svg>`
 
 export default function DIAGNavbar({ style }: Props) {
-    const isCanvas = false
     const [isHidden, setIsHidden] = React.useState(false)
 
     React.useEffect(() => {
-        if (isCanvas) return
-
         let lastY = Math.max(0, window.scrollY)
         let accumulatedDelta = 0
         let direction = 0
@@ -77,7 +69,7 @@ export default function DIAGNavbar({ style }: Props) {
             window.removeEventListener("scroll", handleScroll)
             if (frame) window.cancelAnimationFrame(frame)
         }
-    }, [isCanvas])
+    }, [])
 
     const scrollToHero = (event: React.MouseEvent<HTMLAnchorElement>) => {
         event.preventDefault()
@@ -105,11 +97,7 @@ export default function DIAGNavbar({ style }: Props) {
     return (
         <header
             id="top"
-            className={
-                "diag-navbar" +
-                (isCanvas ? " is-canvas" : "") +
-                (isHidden && !isCanvas ? " is-hidden" : "")
-            }
+            className={"diag-navbar" + (isHidden ? " is-hidden" : "")}
             style={style}
         >
             <style dangerouslySetInnerHTML={{ __html: css }} />
@@ -147,12 +135,6 @@ const css = `
 .diag-navbar.is-hidden {
     transform: translateY(-100%);
     pointer-events: none;
-}
-.diag-navbar.is-canvas {
-    position: relative !important;
-    top: auto !important;
-    left: auto !important;
-    right: auto !important;
 }
 .diag-navbar * {
     box-sizing: border-box;

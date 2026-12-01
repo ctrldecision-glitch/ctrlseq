@@ -24,14 +24,14 @@ export default function App() {
                 <Methodology />
                 <Yourecieve />
                 <BeforeAfter
-                    beforeDesktop="/images/before-desktop.svg"
-                    beforeMobile="/images/before-mobile.png"
-                    afterDesktop="/images/after-desktop.svg"
-                    afterMobile="/images/after-mobile.svg"
+                    beforeDesktop="/images/Desktop before-pricing.svg"
+                    beforeMobile="/images/Mobile before-pricing.png"
+                    afterDesktop="/images/Desktop after-pricing.svg"
+                    afterMobile="/images/Mobile after-pricing.svg"
                 />
-                <Price />
+                <Price intakeUrl={import.meta.env.VITE_INTAKE_URL} />
             </main>
-            <Footer />
+            <Footer emailUrl={import.meta.env.VITE_EMAIL_URL} />
         </>
     )
 }

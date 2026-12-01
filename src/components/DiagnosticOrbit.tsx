@@ -1,12 +1,11 @@
 import * as React from "react"
-import { RenderTarget } from "framer"
 import {
     animate,
     motion,
     useMotionValue,
     useReducedMotion,
     useSpring,
-} from "framer-motion"
+} from "./motion"
 
 type OrbitProps = { style?: React.CSSProperties; isCanvas?: boolean }
 
@@ -151,8 +150,8 @@ function DecisionSequenceOrbit({ style, isCanvas = false }: OrbitProps) {
         if (!section) return
         const restores: (() => void)[] = []
         let child: HTMLElement = section
-        // Framer can clip an otherwise overflow-visible code component in its
-        // enclosing Frame. Open only wrappers containing this orbit alone.
+        // An enclosing layout wrapper can clip overflow-visible content. Open
+        // only wrappers containing this orbit alone.
         // Stop at the shared page stack; its other sections are untouched.
         for (let depth = 0; depth < 4; depth++) {
             const parent = child.parentElement
@@ -1055,18 +1054,11 @@ const orbitCss = `
 @media(prefers-reduced-motion:reduce){.diag-orbit *,.diag-orbit *:before{transition:none!important;scroll-behavior:auto!important}.diag-orbit__panels{transform:none!important;opacity:1!important}}
 `
 
-// @framerSupportedLayoutWidth any
-// @framerSupportedLayoutHeight auto
-// @framerIntrinsicWidth 1440
-// @framerIntrinsicHeight 1000
 export default function DIAGDiagnosticOrbit(props: OrbitProps) {
     return (
         <DecisionSequenceOrbit
             {...props}
-            isCanvas={
-                RenderTarget.current() === RenderTarget.canvas ||
-                props.isCanvas === true
-            }
+            isCanvas={props.isCanvas === true}
         />
     )
 }

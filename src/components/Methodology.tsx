@@ -1,5 +1,4 @@
 import * as React from "react"
-import { RenderTarget } from "framer"
 
 type MethodologyProps = { style?: React.CSSProperties; animate?: boolean }
 
@@ -128,18 +127,11 @@ const methodologyCss = `
 @media(prefers-reduced-motion:reduce){.diag-methodology [data-methodology-beat],.diag-methodology [data-methodology-pending]{opacity:1!important;transform:none!important;transition:none!important}}
 `
 
-// @framerSupportedLayoutWidth any
-// @framerSupportedLayoutHeight auto
-// @framerIntrinsicWidth 1440
-// @framerIntrinsicHeight 800
 export default function DIAGMethodology(props: MethodologyProps) {
     return (
         <MethodologySection
             {...props}
-            animate={
-                RenderTarget.current() !== RenderTarget.canvas &&
-                props.animate !== false
-            }
+            animate={props.animate !== false}
         />
     )
 }

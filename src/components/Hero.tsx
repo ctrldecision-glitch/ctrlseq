@@ -1,5 +1,4 @@
 import * as React from "react"
-import { RenderTarget } from "framer"
 
 type TerrainPoint = { x: number; y: number; u: number; depth: number }
 const clamp = (v: number, lo = 0, hi = 1) => Math.max(lo, Math.min(hi, v))
@@ -623,8 +622,8 @@ function SignalLandscape({
                     resize()
                 }
             })
-        // Window tracking also receives movement over typography and Framer
-        // overlays; the hero rectangle limits the response to this section.
+        // Window tracking includes movement over typography; the hero rectangle
+        // limits the response to this section.
         window.addEventListener("pointermove", pointer, { passive: true })
         window.addEventListener("pointercancel", leave)
         window.addEventListener("blur", leave)
@@ -776,7 +775,6 @@ function SignalHero({
             style={{ ...style, height: "auto" }}
             aria-label="Decision architecture for experts"
         >
-            {/* Framer must emit this static CSS as raw text in the published HTML. */}
             <style dangerouslySetInnerHTML={{ __html: heroCss }} />
             <script dangerouslySetInnerHTML={{ __html: mobileReloadScript }} />
             <SignalLandscape
@@ -805,17 +803,11 @@ function SignalHero({
     )
 }
 
-// @framerSupportedLayoutWidth any
-// @framerSupportedLayoutHeight auto
-// @framerIntrinsicWidth 1440
-// @framerIntrinsicHeight 684
 export default function DIAGSignalHero(props: HeroProps) {
     return (
         <SignalHero
             {...props}
-            paused={
-                RenderTarget.current() === RenderTarget.canvas || props.paused
-            }
+            paused={props.paused}
         />
     )
 }

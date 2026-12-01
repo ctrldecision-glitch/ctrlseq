@@ -1,10 +1,4 @@
 import * as React from "react"
-import { addPropertyControls, ControlType } from "framer"
-
-// @framerSupportedLayoutWidth any
-// @framerSupportedLayoutHeight auto
-// @framerIntrinsicWidth 1440
-// @framerIntrinsicHeight 184
 
 type Props = {
     style?: React.CSSProperties
@@ -180,7 +174,3 @@ const footerCss = `
     .diag-footer { padding-right: 20px; padding-left: 20px; }
 }
 `
-
-addPropertyControls(DIAGFooter, {
-    emailUrl: { type: ControlType.Link, title: "Email destination" },
-})
