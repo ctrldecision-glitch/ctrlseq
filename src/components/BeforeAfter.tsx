@@ -102,7 +102,6 @@ export default function DIAGBeforeAfter(props: Props) {
                         width: 100%;
                         max-width: 100%;
                         margin-inline: 0;
-                        aspect-ratio: 375.2 / 1182.2626;
                         object-fit: contain;
                     }
                 }
