@@ -99,17 +99,11 @@ export default function DIAGBeforeAfter(props: Props) {
                 }
                 @container (max-width: 767px) {
                     .diag-case-study [id$="-after-panel"] .pricing-mobile {
-                        width: calc(100% + 48px);
-                        max-width: none;
-                        margin-inline: -24px;
+                        width: 100%;
+                        max-width: 100%;
+                        margin-inline: 0;
                         aspect-ratio: 375.2 / 1182.2626;
                         object-fit: contain;
-                    }
-                }
-                @container (max-width: 359px) {
-                    .diag-case-study [id$="-after-panel"] .pricing-mobile {
-                        width: calc(100% + 40px);
-                        margin-inline: -20px;
                     }
                 }
             `}</style>
