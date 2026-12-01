@@ -200,7 +200,6 @@ export default function Intake() {
         }
 
         .ctrlseq-intake .email-section {
-          border-top: 1px solid #363733;
           padding-top: 30px;
           margin-top: 40px;
         }
