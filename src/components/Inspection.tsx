@@ -1,5 +1,4 @@
 import * as React from "react"
-import { RenderTarget } from "framer"
 
 type InspectionProps = { style?: React.CSSProperties; animate?: boolean }
 
@@ -121,18 +120,11 @@ const inspectionCss = `
 @media(prefers-reduced-motion:reduce){.diag-inspection [data-inspection-reveal],.diag-inspection [data-inspection-pending]{opacity:1!important;transform:none!important;transition:none!important}}
 `
 
-// @framerSupportedLayoutWidth any
-// @framerSupportedLayoutHeight auto
-// @framerIntrinsicWidth 1440
-// @framerIntrinsicHeight 1200
 export default function DIAGInspection(props: InspectionProps) {
     return (
         <InspectionSection
             {...props}
-            animate={
-                RenderTarget.current() !== RenderTarget.canvas &&
-                props.animate !== false
-            }
+            animate={props.animate !== false}
         />
     )
 }

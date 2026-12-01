@@ -1,8 +1,5 @@
 import * as React from "react"
-import { addPropertyControls, ControlType } from "framer"
 
-// Lightweight Framer component. Upload the four provided PNGs using
-// Before Desktop, Before Mobile, After Desktop and After Mobile in the right panel.
 type ImageValue = string | { src?: string; url?: string }
 type Props = {
     beforeDesktop?: ImageValue
@@ -82,17 +79,21 @@ function PricingImage({
     )
 }
 
-/**
- * @framerSupportedLayoutWidth any
- * @framerSupportedLayoutHeight auto
- * @framerIntrinsicWidth 1400
- * @framerIntrinsicHeight 4000
- */
 export default function DIAGBeforeAfter(props: Props) {
     const id = "diag-" + React.useId().replace(/:/g, "")
     return (
         <section className="diag-case-study" style={props.style}>
             <style dangerouslySetInnerHTML={{ __html: styles }} />
+            <style>{`
+                .diag-case-study .pricing-image img.pricing-mobile {
+                    display: none;
+                }
+                @container (max-width: 767px) {
+                    .diag-case-study .has-mobile img.pricing-mobile {
+                        display: block;
+                    }
+                }
+            `}</style>
             <div className="framer-case-inner">
                 <header className="comparison-header">
                     <h1>Same offer. Same price. Different path to yes.</h1>
@@ -259,26 +260,3 @@ export default function DIAGBeforeAfter(props: Props) {
         </section>
     )
 }
-
-addPropertyControls(DIAGBeforeAfter, {
-    beforeDesktop: {
-        type: ControlType.File,
-        title: "Before Desktop",
-        allowedFileTypes: ["png", "jpg", "webp"],
-    },
-    beforeMobile: {
-        type: ControlType.File,
-        title: "Before Mobile",
-        allowedFileTypes: ["png", "jpg", "webp"],
-    },
-    afterDesktop: {
-        type: ControlType.File,
-        title: "After Desktop",
-        allowedFileTypes: ["png", "jpg", "webp"],
-    },
-    afterMobile: {
-        type: ControlType.File,
-        title: "After Mobile",
-        allowedFileTypes: ["png", "jpg", "webp"],
-    },
-})

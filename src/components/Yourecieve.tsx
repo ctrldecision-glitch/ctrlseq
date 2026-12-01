@@ -2,10 +2,6 @@ import * as React from "react"
 
 type Props = { style?: React.CSSProperties }
 
-// @framerSupportedLayoutWidth any
-// @framerSupportedLayoutHeight auto
-// @framerIntrinsicWidth 1440
-// @framerIntrinsicHeight 520
 export default function DIAGWhatYouReceive({ style }: Props) {
     const headingId = React.useId()
 

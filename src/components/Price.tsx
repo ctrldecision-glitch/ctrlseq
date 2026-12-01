@@ -1,12 +1,7 @@
 import * as React from "react"
-import { addPropertyControls, ControlType } from "framer"
 
 type Props = { style?: React.CSSProperties; intakeUrl?: string }
 
-// @framerSupportedLayoutWidth any
-// @framerSupportedLayoutHeight auto
-// @framerIntrinsicWidth 1440
-// @framerIntrinsicHeight 480
 export default function DIAGPrice({ style, intakeUrl }: Props) {
     const headingId = React.useId()
 
@@ -55,7 +50,3 @@ const priceCss = `
 @media(max-width:767px){.diag-price{padding:80px 24px}.diag-price .diag-price__total{font-size:64px;letter-spacing:-1.28px}.diag-price .diag-price__terms{margin-top:24px;font-size:18px}.diag-price .diag-price__delivery{font-size:16px}}
 @media(max-width:359px){.diag-price{padding-right:20px;padding-left:20px}.diag-price .diag-price__total{font-size:58px;letter-spacing:-1.16px}}
 `
-
-addPropertyControls(DIAGPrice, {
-    intakeUrl: { type: ControlType.Link, title: "Intake page" },
-})

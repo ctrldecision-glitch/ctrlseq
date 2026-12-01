@@ -1,5 +1,4 @@
 import * as React from "react"
-import { RenderTarget } from "framer"
 
 type NarrativeProps = { style?: React.CSSProperties; animate?: boolean }
 
@@ -162,18 +161,11 @@ const narrativeCss = `
 @media(prefers-reduced-motion:reduce){.diag-narrative [data-diag-beat],.diag-narrative [data-diag-pending]{opacity:1!important;transform:none!important;transition:none!important}}
 `
 
-// @framerSupportedLayoutWidth any
-// @framerSupportedLayoutHeight auto
-// @framerIntrinsicWidth 1440
-// @framerIntrinsicHeight 1200
 export default function DIAGNarrative(props: NarrativeProps) {
     return (
         <NarrativeSection
             {...props}
-            animate={
-                RenderTarget.current() !== RenderTarget.canvas &&
-                props.animate !== false
-            }
+            animate={props.animate !== false}
         />
     )
 }
