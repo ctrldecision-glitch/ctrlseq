@@ -1,6 +1,15 @@
 
 import { useState } from "react";
 import type { FormEvent } from "react";
+import heroSource from "./components/Hero.tsx?raw";
+import navbarSource from "./components/Navbar.tsx?raw";
+
+const heroFonts = (
+  heroSource.match(/@font-face\s*\{[^}]*\}/g) || []
+).join("\n");
+
+const logoSvg =
+  navbarSource.match(/const logoSvg\s*=\s*`([\s\S]*?)`/)?.[1] || "";
 
 export default function Intake() {
   const [status, setStatus] = useState("idle");
@@ -28,11 +37,13 @@ export default function Intake() {
   return (
     <main className="ctrlseq-intake">
       <style>{`
+        ${heroFonts}
+
         .ctrlseq-intake {
           background: #171816;
           color: #EDE9DF;
           min-height: 100vh;
-          font-family: 'DIAG Geist', Geist, Arial, sans-serif;
+          font-family: 'DIAG Geist', sans-serif;
           padding: 40px 24px 80px;
           box-sizing: border-box;
           -webkit-font-smoothing: antialiased;
@@ -56,9 +67,14 @@ export default function Intake() {
         }
 
         .ctrlseq-intake .brand {
-          font-size: 22px;
-          font-weight: 600;
-          letter-spacing: -0.6px;
+          display: block;
+          line-height: 0;
+        }
+
+        .ctrlseq-intake .brand svg {
+          display: block;
+          width: auto;
+          height: 20.4px;
         }
 
         .ctrlseq-intake .eyebrow {
@@ -68,7 +84,7 @@ export default function Intake() {
         }
 
         .ctrlseq-intake h1 {
-          font-family: 'DIAG Instrument', 'Instrument Serif', Georgia, serif;
+          font-family: 'DIAG Instrument', serif;
           font-size: clamp(42px, 6vw, 58px);
           font-weight: 400;
           letter-spacing: -1.2px;
@@ -149,6 +165,49 @@ export default function Intake() {
           line-height: 1.6;
         }
 
+        .ctrlseq-intake details {
+          border-bottom: 1px solid #363733;
+          padding-bottom: 22px;
+        }
+
+        .ctrlseq-intake summary {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 24px;
+          list-style: none;
+          cursor: pointer;
+          color: #EDE9DF;
+          font-size: 18px;
+          font-weight: 500;
+          line-height: 1.45;
+        }
+
+        .ctrlseq-intake summary::-webkit-details-marker {
+          display: none;
+        }
+
+        .ctrlseq-intake summary::after {
+          content: "+";
+          color: #B5A17C;
+          font-size: 24px;
+          font-weight: 400;
+          flex-shrink: 0;
+        }
+
+        .ctrlseq-intake details[open] summary::after {
+          content: "−";
+        }
+
+        .ctrlseq-intake summary:focus-visible {
+          outline: 2px solid #B5A17C;
+          outline-offset: 6px;
+        }
+
+        .ctrlseq-intake .toggle-content {
+          padding-top: 4px;
+        }
+
         .ctrlseq-intake .email-section {
           border-top: 1px solid #363733;
           padding-top: 30px;
@@ -184,7 +243,6 @@ export default function Intake() {
           display: flex;
           align-items: center;
           justify-content: center;
-          gap: 10px;
           background: #EDE9DF;
           color: #171816;
           border: 1px solid transparent;
@@ -247,7 +305,8 @@ export default function Intake() {
             margin-top: 36px;
           }
 
-          .ctrlseq-intake label {
+          .ctrlseq-intake label,
+          .ctrlseq-intake summary {
             font-size: 17px;
           }
 
@@ -255,8 +314,8 @@ export default function Intake() {
             margin-bottom: 32px;
           }
 
-          .ctrlseq-intake .brand {
-            font-size: 20px;
+          .ctrlseq-intake .brand svg {
+            height: 17px;
           }
 
           .ctrlseq-intake .eyebrow {
@@ -265,9 +324,7 @@ export default function Intake() {
         }
 
         @media (prefers-reduced-motion: reduce) {
-          .ctrlseq-intake *,
-          .ctrlseq-intake *::before,
-          .ctrlseq-intake *::after {
+          .ctrlseq-intake * {
             transition: none;
           }
         }
@@ -275,14 +332,29 @@ export default function Intake() {
 
       <div className="intake-wrap">
         <header className="intake-header">
-          <span className="brand">CTRLSEQ.</span>
+          <span
+            className="brand"
+            role="img"
+            aria-label="CTRLSEQ"
+            dangerouslySetInnerHTML={{ __html: logoSvg }}
+          />
           <span className="eyebrow">CLIENT INTAKE</span>
         </header>
 
         <h1>Tell me about your page.</h1>
         <p>A few details before I begin your rewrite.</p>
 
-        <form onSubmit={handleSubmit}>
+        <form
+          onSubmit={handleSubmit}
+          onInvalidCapture={(event) => {
+            const field = event.target as HTMLElement;
+            const details = field.closest("details");
+
+            if (details) {
+              details.open = true;
+            }
+          }}
+        >
           <div className="question">
             <span className="number">01</span>
             <label htmlFor="url">
@@ -318,16 +390,23 @@ export default function Intake() {
 
           <div className="question">
             <span className="number">03</span>
-            <label htmlFor="action">
-              What's the one action you want visitors to take, and what happens right after?
-            </label>
-            <textarea
-              id="action"
-              name="conversion_action"
-              placeholder="Example: Book a free 30-minute call. I reply within 24 hours."
-              rows={3}
-              required
-            />
+
+            <details>
+              <summary id="action-label">
+                What's the one action you want visitors to take, and what happens right after?
+              </summary>
+
+              <div className="toggle-content">
+                <textarea
+                  id="action"
+                  name="conversion_action"
+                  aria-labelledby="action-label"
+                  placeholder="Example: Book a free 30-minute call. I reply within 24 hours."
+                  rows={3}
+                  required
+                />
+              </div>
+            </details>
           </div>
 
           <div className="optional">
@@ -336,34 +415,48 @@ export default function Intake() {
 
           <div className="question">
             <span className="number">04</span>
-            <label htmlFor="waiting">
-              What does your ideal customer lose by waiting another month?
-            </label>
-            <p>
-              Revenue, time, opportunities, or anything else. An estimate is fine.
-            </p>
-            <textarea
-              id="waiting"
-              name="cost_of_waiting"
-              placeholder="Your answer"
-              rows={3}
-            />
+
+            <details>
+              <summary id="waiting-label">
+                What does your ideal customer lose by waiting another month?
+              </summary>
+
+              <div className="toggle-content">
+                <p>
+                  Revenue, time, opportunities, or anything else. An estimate is fine.
+                </p>
+                <textarea
+                  id="waiting"
+                  name="cost_of_waiting"
+                  aria-labelledby="waiting-label"
+                  placeholder="Your answer"
+                  rows={3}
+                />
+              </div>
+            </details>
           </div>
 
           <div className="question">
             <span className="number">05</span>
-            <label htmlFor="objections">
-              What do potential clients say when they hesitate or decide not to buy?
-            </label>
-            <p>
-              Real examples if you have them: price, trust, timing.
-            </p>
-            <textarea
-              id="objections"
-              name="buyer_objections"
-              placeholder="Your answer"
-              rows={3}
-            />
+
+            <details>
+              <summary id="objections-label">
+                What do potential clients say when they hesitate or decide not to buy?
+              </summary>
+
+              <div className="toggle-content">
+                <p>
+                  Real examples if you have them: price, trust, timing.
+                </p>
+                <textarea
+                  id="objections"
+                  name="buyer_objections"
+                  aria-labelledby="objections-label"
+                  placeholder="Your answer"
+                  rows={3}
+                />
+              </div>
+            </details>
           </div>
 
           <div className="question">
@@ -415,29 +508,11 @@ export default function Intake() {
                 status === "success"
               }
             >
-              {status === "sending" ? (
-                "Submitting..."
-              ) : status === "success" ? (
-                "Details received"
-              ) : (
-                <>
-                  Continue to payment ($124.50)
-                  <svg
-                    width="16"
-                    height="16"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.5"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    aria-hidden="true"
-                  >
-                    <path d="M5 12h14" />
-                    <path d="m12 5 7 7-7 7" />
-                  </svg>
-                </>
-              )}
+              {status === "sending"
+                ? "Submitting..."
+                : status === "success"
+                ? "Details received"
+                : "Continue to payment ($124.50)"}
             </button>
 
             <p className="payment-note">
