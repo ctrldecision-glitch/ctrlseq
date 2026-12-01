@@ -61,7 +61,6 @@ export default function Intake() {
         .ctrlseq-intake .intake-header {
           display: flex;
           align-items: center;
-          justify-content: space-between;
           padding-bottom: 24px;
           border-bottom: 1px solid #363733;
         }
@@ -75,12 +74,6 @@ export default function Intake() {
           display: block;
           width: auto;
           height: 20.4px;
-        }
-
-        .ctrlseq-intake .eyebrow {
-          font-size: 11px;
-          letter-spacing: 1.5px;
-          color: #A5A49D;
         }
 
         .ctrlseq-intake h1 {
@@ -157,8 +150,6 @@ export default function Intake() {
         }
 
         .ctrlseq-intake .optional {
-          border-top: 1px solid #363733;
-          padding-top: 26px;
           margin: 40px 0 32px;
           color: #B5A17C;
           font-size: 13px;
@@ -317,10 +308,6 @@ export default function Intake() {
           .ctrlseq-intake .brand svg {
             height: 17px;
           }
-
-          .ctrlseq-intake .eyebrow {
-            font-size: 10px;
-          }
         }
 
         @media (prefers-reduced-motion: reduce) {
@@ -338,23 +325,12 @@ export default function Intake() {
             aria-label="CTRLSEQ"
             dangerouslySetInnerHTML={{ __html: logoSvg }}
           />
-          <span className="eyebrow">CLIENT INTAKE</span>
         </header>
 
         <h1>Tell me about your page.</h1>
         <p>A few details before I begin your rewrite.</p>
 
-        <form
-          onSubmit={handleSubmit}
-          onInvalidCapture={(event) => {
-            const field = event.target as HTMLElement;
-            const details = field.closest("details");
-
-            if (details) {
-              details.open = true;
-            }
-          }}
-        >
+        <form onSubmit={handleSubmit}>
           <div className="question">
             <span className="number">01</span>
             <label htmlFor="url">
@@ -390,23 +366,16 @@ export default function Intake() {
 
           <div className="question">
             <span className="number">03</span>
-
-            <details>
-              <summary id="action-label">
-                What's the one action you want visitors to take, and what happens right after?
-              </summary>
-
-              <div className="toggle-content">
-                <textarea
-                  id="action"
-                  name="conversion_action"
-                  aria-labelledby="action-label"
-                  placeholder="Example: Book a free 30-minute call. I reply within 24 hours."
-                  rows={3}
-                  required
-                />
-              </div>
-            </details>
+            <label htmlFor="action">
+              What's the one action you want visitors to take, and what happens right after?
+            </label>
+            <textarea
+              id="action"
+              name="conversion_action"
+              placeholder="Example: Book a free 30-minute call. I reply within 24 hours."
+              rows={3}
+              required
+            />
           </div>
 
           <div className="optional">
@@ -429,7 +398,6 @@ export default function Intake() {
                   id="waiting"
                   name="cost_of_waiting"
                   aria-labelledby="waiting-label"
-                  placeholder="Your answer"
                   rows={3}
                 />
               </div>
@@ -452,7 +420,6 @@ export default function Intake() {
                   id="objections"
                   name="buyer_objections"
                   aria-labelledby="objections-label"
-                  placeholder="Your answer"
                   rows={3}
                 />
               </div>
@@ -461,18 +428,24 @@ export default function Intake() {
 
           <div className="question">
             <span className="number">06</span>
-            <label htmlFor="restrictions">
-              Anything I must not change or claim?
-            </label>
-            <p>
-              Specific wording, results you can't promise, or things you don't offer.
-            </p>
-            <textarea
-              id="restrictions"
-              name="restrictions"
-              placeholder="Your answer"
-              rows={3}
-            />
+
+            <details>
+              <summary id="restrictions-label">
+                Anything I must not change or claim?
+              </summary>
+
+              <div className="toggle-content">
+                <p>
+                  Specific wording, results you can't promise, or things you don't offer.
+                </p>
+                <textarea
+                  id="restrictions"
+                  name="restrictions"
+                  aria-labelledby="restrictions-label"
+                  rows={3}
+                />
+              </div>
+            </details>
           </div>
 
           <div className="email-section">
