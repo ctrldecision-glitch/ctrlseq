@@ -38,6 +38,13 @@ export default function Intake() {
         <style>{`
           ${heroFonts}
 
+          @media (min-width: 768px) {
+            .diag-navbar:has(+ .ctrlseq-intake) .diag-navbar__bar {
+              max-width: 640px;
+              padding-inline: 0;
+            }
+          }
+
           .ctrlseq-intake {
             background: #171816;
             color: #EDE9DF;
