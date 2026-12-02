@@ -15,11 +15,11 @@ export default function DIAGPrice({ style, intakeUrl }: Props) {
             <div className="diag-price__content">
                 <p className="diag-price__label">PRICE</p>
                 <h2 id={headingId} className="diag-price__total">
-                    $149 total.
+                    $249 total.
                 </h2>
                 <p className="diag-price__terms">
-                    <span>$74.50 to start.</span>
-                    <span>$74.50 when I deliver.</span>
+                    <span>$124.50 to start.</span>
+                    <span>$124.50 when I deliver.</span>
                 </p>
                 <p className="diag-price__delivery">
                     Delivered within 24 hours of receiving your deposit and
