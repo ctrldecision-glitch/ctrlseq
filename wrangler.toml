@@ -1,3 +1,10 @@
 name = "ctrlseq"
 pages_build_output_dir = "./dist"
 compatibility_date = "2026-12-01"
+
+# Production test-payment database. Preview deployments require an isolated database.
+[[d1_databases]]
+binding = "DB"
+database_name = "ctrlseq-orders"
+database_id = "e6ddc947-6eca-4170-89cf-8832a3e511e4"
+migrations_dir = "migrations"

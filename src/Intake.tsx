@@ -1,5 +1,6 @@
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { pay, paymentRequest, readSession, saveSession } from "./payments";
 import type { FormEvent } from "react";
 import heroSource from "./components/Hero.tsx?raw";
 import Navbar from "./components/Navbar";
@@ -11,23 +12,98 @@ const heroFonts = (
 export default function Intake() {
   const [status, setStatus] = useState("idle");
 
+  const formRef = useRef<HTMLFormElement>(null);
+  const busy = useRef(false);
+  const [message, setMessage] = useState("");
+
+  useEffect(() => {
+    try {
+      const session = readSession();
+      for (const control of Array.from(formRef.current!.elements)) {
+        if (control instanceof HTMLInputElement || control instanceof HTMLTextAreaElement) {
+          control.value = session.answers[control.name] || "";
+          control.readOnly = session.submitted;
+        }
+      }
+      const reconcile = () => {
+        const current = readSession();
+        if (busy.current || !current.orderId) return;
+        paymentRequest("status", current).then(result => {
+          if (result.status === "paid") {
+            setStatus("success");
+            setMessage("Payment received. Order " + result.orderId + ". Remaining balance $124.50 after delivery.");
+          }
+        }).catch(() => {});
+      };
+      reconcile();
+      window.addEventListener("online", reconcile);
+      window.addEventListener("focus", reconcile);
+      return () => {
+        window.removeEventListener("online", reconcile);
+        window.removeEventListener("focus", reconcile);
+      };
+    } catch {
+      setMessage("Allow browser storage to save your answers and continue to payment.");
+      setStatus("error");
+    }
+  }, []);
+
+  function saveDraft() {
+    try {
+      const session = readSession();
+      if (!session.submitted) {
+        session.answers = Object.fromEntries(new FormData(formRef.current!).entries()) as Record<string, string>;
+        saveSession(session);
+      }
+    } catch {
+      setMessage("Allow browser storage to save your answers and continue to payment.");
+      setStatus("error");
+    }
+  }
+
   async function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
+    if (busy.current) return;
+    busy.current = true;
     setStatus("sending");
-
+    setMessage("");
+    async function submit() {
+      const session = readSession();
+      if (!session.submitted) {
+        session.answers = Object.fromEntries(new FormData(formRef.current!).entries()) as Record<string, string>;
+        session.submitted = true;
+        saveSession(session);
+      }
+      for (const control of Array.from(formRef.current!.elements)) {
+        if (control instanceof HTMLInputElement || control instanceof HTMLTextAreaElement) control.readOnly = true;
+      }
+      const result = await pay(session);
+      if (result.status !== "paid") throw new Error("Payment confirmation is pending. Please retry shortly.");
+      setStatus("success");
+      setMessage("Payment received. Order " + result.orderId + ". Remaining balance $124.50 after delivery.");
+    }
     try {
-      const response = await fetch(
-        "https://formspree.io/f/mljbqbjn",
-        {
-          method: "POST",
-          body: new FormData(e.currentTarget),
-          headers: { Accept: "application/json" },
+      if (navigator.locks) {
+        await navigator.locks.request("ctrlseq-payment", { ifAvailable: true }, async lock => {
+          if (!lock) throw new Error("Checkout is open in another tab. Please continue there.");
+          await submit();
+        });
+      } else {
+        await submit();
+      }
+    } catch (error) {
+      if ((error as { status?: number }).status === 400) {
+        const session = readSession();
+        session.submitted = false;
+        saveSession(session);
+        for (const control of Array.from(formRef.current!.elements)) {
+          if (control instanceof HTMLInputElement || control instanceof HTMLTextAreaElement) control.readOnly = false;
         }
-      );
-
-      setStatus(response.ok ? "success" : "error");
-    } catch {
+      }
       setStatus("error");
+      setMessage(error instanceof Error ? error.message : "Payment could not be confirmed. Please retry.");
+    } finally {
+      busy.current = false;
     }
   }
 
@@ -311,7 +387,7 @@ export default function Intake() {
           <h1>Tell me about your page.</h1>
           <p>A few details before I begin your rewrite.</p>
 
-          <form onSubmit={handleSubmit}>
+          <form ref={formRef} onSubmit={handleSubmit} onInput={saveDraft}>
             <div className="question">
               <span className="number">01</span>
               <label htmlFor="url">
@@ -471,8 +547,7 @@ export default function Intake() {
 
               {status === "success" && (
                 <div className="status" role="status">
-                  Your details have been received.
-                  Online payment is not yet available.
+                  {message}
                 </div>
               )}
 
@@ -481,7 +556,7 @@ export default function Intake() {
                   className="status status-error"
                   role="alert"
                 >
-                  Submission failed. Please try again.
+                  {message}
                 </div>
               )}
             </div>

@@ -26,3 +26,7 @@ the SPA entry point.
 
 Set `VITE_INTAKE_URL` and `VITE_EMAIL_URL` in the Cloudflare Pages build
 environment to configure the pricing CTA and footer email link.
+## Payments
+
+See [payment setup and merchant operations](docs/PAYMENTS.md) for Razorpay test
+credentials, D1 migrations, webhook notifications, order lookup, and verification.

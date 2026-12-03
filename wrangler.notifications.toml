@@ -1,0 +1,14 @@
+name = "ctrlseq-notification-recovery"
+main = "workers/notifications.ts"
+compatibility_date = "2026-12-01"
+workers_dev = false
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+# Use the same database ID as the corresponding Pages deployment.
+[[d1_databases]]
+binding = "DB"
+database_name = "ctrlseq-orders"
+database_id = "e6ddc947-6eca-4170-89cf-8832a3e511e4"
+migrations_dir = "migrations"
