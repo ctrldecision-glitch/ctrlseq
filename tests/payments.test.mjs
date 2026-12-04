@@ -33,7 +33,7 @@ function fixture() {
       async run() { return { meta: { changes: Number(sql.prepare(query).run(...values).changes) } }; },
     };
   } };
-  const env = { DB, PAYPAL_CLIENT_ID: 'fixture-client', PAYPAL_CLIENT_SECRET: 'fixture-secret',
+  const env = { DB, PAYPAL_CLIENT_ID: 'fixture-client-' + crypto.randomUUID(), PAYPAL_CLIENT_SECRET: 'fixture-secret',
     PAYPAL_WEBHOOK_ID: 'fixture-webhook-id', PAYPAL_MERCHANT_ID: merchantId };
   let remote, payment;
   const orders = new Map(), createKeys = new Map(), captureKeys = new Set();
@@ -46,9 +46,9 @@ function fixture() {
     assert.match(url, /^https:\/\/api-m\.sandbox\.paypal\.com\//, 'Only Sandbox API calls allowed');
     state.apiCalls.push(url);
     if (url.endsWith('/v1/oauth2/token')) {
-      assert.equal(init.headers.Authorization, 'Basic ' + btoa('fixture-client:fixture-secret'));
+      assert.equal(init.headers.Authorization, 'Basic ' + btoa(env.PAYPAL_CLIENT_ID + ':' + env.PAYPAL_CLIENT_SECRET));
       assert.equal(init.body, 'grant_type=client_credentials');
-      return Response.json({ access_token: 'fixture-access' }, {status: state.badCredentials ? 401 : 200});
+      return Response.json({ access_token: 'fixture-access', ...(state.expiresIn ? {expires_in:state.expiresIn} : {}) }, {status: state.badCredentials ? 401 : 200});
     }
     assert.equal(init.headers.Authorization, 'Bearer fixture-access');
     if (url.endsWith('/v1/notifications/verify-webhook-signature')) {
@@ -203,7 +203,8 @@ test('lost creation response retries the same provider request ID without anothe
   assert.equal((await f.create()).status,200); assert.equal(f.state.createPosts,2); assert.equal(f.state.creates,1);
 });
 test('Formspree outage retains answers and blocks checkout until intake notification succeeds', async () => {
-  const f=fixture(); f.state.formFailure=true; assert.equal((await f.create()).status,502); assert.ok(f.row().intake_json); assert.equal(f.state.creates,0);
+  const f=fixture(); f.state.formFailure=true; assert.equal((await f.create()).status,502); assert.ok(f.row().intake_json); assert.equal(f.state.creates,1);
+  assert.equal(f.row().formspree_status,'pending'); assert.equal(f.row().paypal_order_id,orderId); assert.equal(f.row().status,'ready');
   f.state.formFailure=false; assert.equal((await f.create()).status,200);
 });
 test('configuration fails closed and credentials are never returned; all API hosts are Sandbox', async () => {
@@ -713,4 +714,108 @@ test('status alias logic never accepts missing or null IDs for ordinary PayPal o
   const f=fixture(); await f.create();
   assert.equal((await f.call('status',{})).status,404);
   assert.equal((await f.call('status',{orderId:null})).status,404);
+});
+
+test('a full authenticated create representation avoids redundant GETs but still validates every ownership field',async()=>{
+  const f=fixture(); const result=await f.create(); assert.equal(result.status,200);
+  assert.equal(f.state.apiCalls.filter(url=>url.includes('/v2/checkout/orders/')).length,0);
+  assert.match(result.headers.get('server-timing'),/paypal_create/);
+  assert.equal(result.headers.get('server-timing').includes('fixture-secret'),false);
+  assert.equal(result.headers.get('server-timing').includes(f.row().id),false);
+  assert.equal(f.row().status,'ready'); assert.equal(f.row().paid_at,null);
+});
+test('a sparse create representation falls back to one canonical read',async()=>{
+  const f=fixture(); const providerFetch=globalThis.fetch;
+  globalThis.fetch=async(url,init)=>{
+    const response=await providerFetch(url,init);
+    if(url.endsWith('/v2/checkout/orders') && init.method==='POST') return Response.json({id:orderId,status:'CREATED'});
+    return response;
+  };
+  assert.equal((await f.create()).status,200);
+  assert.equal(f.state.apiCalls.filter(url=>url.includes('/v2/checkout/orders/')).length,1);
+});
+test('an incorrect complete create representation is rejected without an approval redirect',async()=>{
+  const f=fixture(); const providerFetch=globalThis.fetch;
+  globalThis.fetch=async(url,init)=>{
+    const response=await providerFetch(url,init);
+    if(url.endsWith('/v2/checkout/orders') && init.method==='POST') {
+      const data=await response.json(); data.purchase_units[0].payee.merchant_id='OTHER00000001'; return Response.json(data);
+    }
+    return response;
+  };
+  const result=await f.create(); assert.equal(result.status,409); assert.equal(result.body.approvalUrl,undefined);
+  assert.equal(f.row().paypal_order_id,null); assert.notEqual(f.row().status,'paid');
+});
+test('an idempotent create replay reads current state instead of trusting a stale unapproved response',async()=>{
+  const f=fixture(); f.state.lostCreate=true; assert.equal((await f.create()).status,503);
+  const stale=structuredClone(f.remote); f.capture();
+  const providerFetch=globalThis.fetch;
+  globalThis.fetch=async(url,init)=>{
+    if(url.endsWith('/v2/checkout/orders') && init.method==='POST') return Response.json(stale);
+    return providerFetch(url,init);
+  };
+  const result=await f.create(); assert.equal(result.status,200); assert.equal(result.body.status,'paid');
+  assert.equal(f.row().paypal_capture_id,captureId); assert.equal(f.state.creates,1);
+});
+test('Formspree and PayPal creation overlap, but redirect waits for durable intake delivery acknowledgment',async()=>{
+  const f=fixture(); const providerFetch=globalThis.fetch;
+  let release,started;
+  const gate=new Promise(resolve=>{release=resolve;}); const notice=new Promise(resolve=>{started=resolve;});
+  globalThis.fetch=async(url,init)=>{
+    if(url==='https://formspree.io/f/mljbqbjn') {started();await gate;}
+    return providerFetch(url,init);
+  };
+  let settled=false; const request=f.create().then(result=>{settled=true;return result;}); await notice;
+  for(let attempt=0;attempt<100 && !f.row()?.paypal_order_id;attempt++) await new Promise(resolve=>setTimeout(resolve,1));
+  assert.equal(f.state.creates,1); assert.equal(f.row().paypal_order_id,orderId);
+  assert.equal(settled,false); assert.equal(f.row().formspree_status,'pending');
+  release(); const result=await request; assert.equal(result.status,200); assert.equal(f.row().formspree_status,'sent');
+});
+test('failed parallel Formspree delivery cannot return an approval URL or lose the prepared provider order',async()=>{
+  const f=fixture(); f.state.formFailure=true; const result=await f.create();
+  assert.equal(result.status,502); assert.equal(result.body.approvalUrl,undefined);
+  assert.equal(f.row().formspree_status,'pending'); assert.equal(f.row().paypal_order_id,orderId);
+  assert.equal(f.row().paypal_create_lease_token,null);
+  f.state.formFailure=false; assert.equal((await f.create()).status,200);
+  assert.equal(f.state.creates,1); assert.equal(f.row().formspree_status,'sent');
+});
+const authCalls=f=>f.state.apiCalls.filter(url=>url.endsWith('/v1/oauth2/token')).length;
+test('unexpired OAuth credentials are reused only server-side across requests',async()=>{
+  const f=fixture(); f.state.expiresIn=3600; await f.create(); assert.equal(authCalls(f),1);
+  const result=await f.call('status',{orderId:f.row().id}); assert.equal(result.status,200);
+  assert.equal(authCalls(f),1); assert.match(result.headers.get('server-timing'),/paypal_auth_cached/);
+  assert.equal(JSON.stringify(result.body).includes('fixture-access'),false);
+});
+test('credential rotation invalidates OAuth cache reuse',async()=>{
+  const f=fixture(); f.state.expiresIn=3600; await f.create();
+  f.env.PAYPAL_CLIENT_SECRET='rotated-fixture-secret';
+  assert.equal((await f.call('status',{orderId:f.row().id})).status,200); assert.equal(authCalls(f),2);
+});
+test('expired OAuth cache entries require new authentication',async t=>{
+  const f=fixture(); let now=100; t.mock.method(performance,'now',()=>now); f.state.expiresIn=61;
+  await f.create(); now+=1001;
+  assert.equal((await f.call('status',{orderId:f.row().id})).status,200); assert.equal(authCalls(f),2);
+});
+test('a provider 401 evicts the cached token without automatically retrying payment mutations',async()=>{
+  const f=fixture(); f.state.expiresIn=3600; await f.create(); const providerFetch=globalThis.fetch;
+  let reject=true;
+  globalThis.fetch=(url,init)=>{
+    if(reject && url.includes('/v2/checkout/orders/')) {reject=false; return Response.json({}, {status:401});}
+    return providerFetch(url,init);
+  };
+  assert.equal((await f.call('status',{orderId:f.row().id})).status,502);
+  assert.equal((await f.call('status',{orderId:f.row().id})).status,200); assert.equal(authCalls(f),2);
+  assert.equal(f.state.capturePosts,0); assert.equal(f.state.creates,1);
+});
+
+test('a stale first-attempt snapshot cannot acquire a claim after another create attempt',async()=>{
+  const f=fixture(); const prepare=f.env.DB.prepare;
+  f.env.DB.prepare=query=>{
+    if(query.startsWith('UPDATE orders SET paypal_create_lease_until')) {
+      f.sql.prepare('UPDATE orders SET paypal_create_attempted_at=?').run(Date.now());
+    }
+    return prepare(query);
+  };
+  assert.equal((await f.create()).status,409); assert.equal(f.state.creates,0);
+  assert.equal(f.state.notifications.length,0);
 });

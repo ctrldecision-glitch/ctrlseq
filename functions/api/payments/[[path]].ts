@@ -121,20 +121,34 @@ function validateIntake(input: Record<string, unknown>) {
 const paypalBase = 'https://api-m.sandbox.paypal.com';
 const providerId = /^[A-Z0-9]{10,32}$/;
 const retryHorizon = 5 * 60 * 60 * 1000; // PayPal retains request IDs for six hours.
+let oauthCache: { key: string; token: string; expiresAt: number } | undefined;
 function paypal(env: Env, timings?: Timings): PayPalAPI {
   let token: Promise<string> | undefined;
   return async (path, init = {}, requestId) => {
-    token ||= measured(timings, 'paypal_auth', async () => {
-      const response = await fetch(paypalBase + '/v1/oauth2/token', {
-        method: 'POST', headers: { Authorization: 'Basic ' + btoa(env.PAYPAL_CLIENT_ID + ':' + env.PAYPAL_CLIENT_SECRET),
-          'Content-Type': 'application/x-www-form-urlencoded' },
-        body: 'grant_type=client_credentials', signal: AbortSignal.timeout(15000),
+    token ||= (async () => {
+      const cacheKey = await hash(env.PAYPAL_CLIENT_ID + '\0' + env.PAYPAL_CLIENT_SECRET);
+      if (oauthCache?.key === cacheKey && oauthCache.expiresAt > performance.now()) {
+        if (timings) timings.paypal_auth_cached = { duration: 0, count: 1 };
+        return oauthCache.token;
+      }
+      return measured(timings, 'paypal_auth', async () => {
+        const response = await fetch(paypalBase + '/v1/oauth2/token', {
+          method: 'POST', headers: { Authorization: 'Basic ' + btoa(env.PAYPAL_CLIENT_ID + ':' + env.PAYPAL_CLIENT_SECRET),
+            'Content-Type': 'application/x-www-form-urlencoded' },
+          body: 'grant_type=client_credentials', signal: AbortSignal.timeout(15000),
+        });
+        if (!response.ok) throw new HttpError(502, 'Sandbox payments are unavailable. Please retry.');
+        const data = await response.json() as { access_token?: string; expires_in?: number };
+        if (!data.access_token) throw new HttpError(502, 'Sandbox payments are unavailable. Please retry.');
+        // Isolate memory only, credential-scoped, at most four minutes. A secret
+        // change or a provider 401 invalidates reuse; no token reaches the browser.
+        if (typeof data.expires_in === 'number' && data.expires_in > 60) {
+          oauthCache = { key: cacheKey, token: data.access_token,
+            expiresAt: performance.now() + Math.min(data.expires_in - 60, 240) * 1000 };
+        }
+        return data.access_token;
       });
-      if (!response.ok) throw new HttpError(502, 'Sandbox payments are unavailable. Please retry.');
-      const data = await response.json() as { access_token?: string };
-      if (!data.access_token) throw new HttpError(502, 'Sandbox payments are unavailable. Please retry.');
-      return data.access_token;
-    });
+    })();
     const accessToken = await token;
     const name = path.endsWith('/capture') ? 'paypal_capture' :
       path.endsWith('/v2/checkout/orders') ? 'paypal_create' :
@@ -145,6 +159,7 @@ function paypal(env: Env, timings?: Timings): PayPalAPI {
           Prefer: 'return=representation', ...(requestId ? { 'PayPal-Request-Id': requestId } : {}) },
         signal: AbortSignal.timeout(15000),
       });
+      if (response.status === 401 && oauthCache?.token === accessToken) oauthCache = undefined;
       if (!response.ok) throw new HttpError(502, 'Payment service is unavailable. Your answers are saved. Please retry.');
       return response.json();
     });
@@ -160,9 +175,10 @@ async function paypalAccessHash(accessHash: string) {
 async function findOrder(env: Env, accessHash: string) {
   // An authorized handoff has its own provider-scoped row. The legacy row and
   // capability hash remain intact. Lookup also recovers a lost create response.
-  const current = await env.DB.prepare('SELECT * FROM orders WHERE access_hash = ?')
-    .bind(await paypalAccessHash(accessHash)).first<Order>();
-  return current || env.DB.prepare('SELECT * FROM orders WHERE access_hash = ?').bind(accessHash).first<Order>();
+  const scoped = await paypalAccessHash(accessHash);
+  return env.DB.prepare(`SELECT * FROM orders WHERE access_hash IN (?, ?)
+    ORDER BY CASE WHEN access_hash = ? THEN 0 ELSE 1 END LIMIT 1`)
+    .bind(scoped, accessHash, scoped).first<Order>();
 }
 function legacyHasNoRecordedPayment(order: Order) {
   return /^CS-[a-f0-9]{32}$/.test(order.id) && order.payment_provider === 'razorpay' && order.status === 'ready' &&
@@ -193,7 +209,7 @@ function checkProviderOrder(order: Order, remote: any, env: Env) {
   requirePayPal(order, env);
   const unit = remote.purchase_units?.[0];
   if (!providerId.test(remote.id || '') || remote.id !== order.paypal_order_id || remote.intent !== 'CAPTURE' ||
-      remote.purchase_units?.length !== 1 || unit.reference_id !== order.id || unit.custom_id !== order.id ||
+      !Array.isArray(remote.purchase_units) || remote.purchase_units.length !== 1 || unit.reference_id !== order.id || unit.custom_id !== order.id ||
       unit.invoice_id !== order.id || !exactAmount(unit.amount) || unit.payee?.merchant_id !== order.paypal_merchant_id) {
     throw new HttpError(409, 'Payment order could not be verified.');
   }
@@ -244,8 +260,9 @@ async function claimProvider(env: Env, order: Order, kind: 'create' | 'capture')
     paypal_${kind}_attempted_at = CASE WHEN paypal_${kind}_attempted_at = 0 THEN ? ELSE paypal_${kind}_attempted_at END,
     status = CASE WHEN ? = 'create' THEN 'creating' ELSE status END
     WHERE id = ? AND status != 'paid' AND paypal_${kind}_lease_until < ?
+    AND paypal_${kind}_attempted_at = ?
     AND (paypal_${kind}_attempted_at = 0 OR paypal_${kind}_attempted_at > ?) RETURNING *`)
-    .bind(now + 120000, token, now, kind, order.id, now, now - retryHorizon).first<Order>();
+    .bind(now + 120000, token, now, kind, order.id, now, firstAttempt, now - retryHorizon).first<Order>();
   if (!claimed) throw new HttpError(409, 'Your payment is being reconciled. Please retry shortly.');
   return async () => {
     await env.DB.prepare(`UPDATE orders SET paypal_${kind}_lease_until = 0, paypal_${kind}_lease_token = NULL
@@ -398,12 +415,14 @@ async function networkKey(env: Env, request: Request) {
 async function attachCreatedOrder(env: Env, order: Order, remote: any) {
   checkProviderOrder({ ...order, paypal_order_id: remote.id }, remote, env);
   const approval = ['COMPLETED', 'APPROVED'].includes(remote.status) ? null : approvalURL(remote);
-  await env.DB.prepare(`UPDATE orders SET paypal_order_id = ?, paypal_approval_url = ?, status = 'ready'
+  const updated = await env.DB.prepare(`UPDATE orders SET paypal_order_id = ?, paypal_approval_url = ?, status = 'ready'
     WHERE id = ? AND payment_provider = 'paypal' AND status != 'paid'
-    AND (paypal_order_id IS NULL OR paypal_order_id = ?)`)
-    .bind(remote.id, approval, order.id, remote.id).run();
-  const saved = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(order.id).first<Order>();
+    AND (paypal_order_id IS NULL OR paypal_order_id = ?) RETURNING *`)
+    .bind(remote.id, approval, order.id, remote.id).first<Order>();
+  // A capture webhook may have marked the row paid concurrently. Never overwrite it.
+  const saved = updated || await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(order.id).first<Order>();
   if (saved?.paypal_order_id !== remote.id) throw new HttpError(409, 'Payment order requires merchant review.');
+  return saved;
 }
 async function create(context: Context, data: Record<string, any>, accessHash: string, network: string, api: PayPalAPI) {
   const { env } = context;
@@ -426,32 +445,53 @@ async function create(context: Context, data: Record<string, any>, accessHash: s
     const emailKey = await hash(env.PAYPAL_CLIENT_SECRET + '|email|' + answers.email.toLowerCase());
     await consumeLimit(env, 'new:email:' + emailKey, 3600000, 3);
     await consumeLimit(env, 'new:global', 3600000, 100);
-    await env.DB.prepare(`INSERT INTO orders (id, access_hash, intake_json, intake_email, created_at,
+    existing = await env.DB.prepare(`INSERT INTO orders (id, access_hash, intake_json, intake_email, created_at,
       payment_provider, paypal_environment, paypal_merchant_id)
-      VALUES (?, ?, ?, ?, ?, 'paypal', 'sandbox', ?) ON CONFLICT(access_hash) DO NOTHING`)
-      .bind(targetId, targetHash, intake, answers.email, Date.now(), env.PAYPAL_MERCHANT_ID).run();
+      VALUES (?, ?, ?, ?, ?, 'paypal', 'sandbox', ?) ON CONFLICT(access_hash) DO NOTHING RETURNING *`)
+      .bind(targetId, targetHash, intake, answers.email, Date.now(), env.PAYPAL_MERCHANT_ID).first<Order>();
   }
-  let order = (await findOrder(env, accessHash))!;
+  let order = existing || (await findOrder(env, accessHash))!;
   if (order.intake_json !== intake) throw new HttpError(409, 'This order already has saved answers. Restore them before retrying.');
   if (await reconcile(env, order, api)) return paidResponse(context, (await findOrder(env, accessHash))!);
-  await notifyFormspree(env, order, false, context.timings);
   if (!order.paypal_order_id) {
+    const freshCreate = order.paypal_create_attempted_at === 0;
     const release = await claimProvider(env, order, 'create');
+    let canRedirect = false;
     try {
-      const remote = await api('/v2/checkout/orders', { method: 'POST', body: JSON.stringify({
-        intent: 'CAPTURE', purchase_units: [{ reference_id: order.id, custom_id: order.id, invoice_id: order.id,
-          description: 'CTRLSEQ upfront payment', amount: { currency_code: currency, value: '124.50' },
-          payee: { merchant_id: order.paypal_merchant_id } }],
-        payment_source: { paypal: { experience_context: { brand_name: 'CTRLSEQ', shipping_preference: 'NO_SHIPPING',
-          user_action: 'PAY_NOW', return_url: 'https://ctrlseq.com/intake?paypal=return',
-          cancel_url: 'https://ctrlseq.com/intake?paypal=cancel' } } },
-      }) }, 'C-' + order.id);
-      if (!providerId.test(remote.id || '')) throw new HttpError(409, 'Payment order requires merchant review.');
-      const canonical = await api('/v2/checkout/orders/' + encodeURIComponent(remote.id));
-      await attachCreatedOrder(env, order, canonical);
+      // Intake is already durable. These independent operations can overlap,
+      // but both must succeed before redirect; no cron deployment is assumed.
+      const [created, notified] = await Promise.allSettled([
+        (async () => {
+          const remote = await api('/v2/checkout/orders', { method: 'POST', body: JSON.stringify({
+            intent: 'CAPTURE', purchase_units: [{ reference_id: order.id, custom_id: order.id, invoice_id: order.id,
+              description: 'CTRLSEQ upfront payment', amount: { currency_code: currency, value: '124.50' },
+              payee: { merchant_id: order.paypal_merchant_id } }],
+            payment_source: { paypal: { experience_context: { brand_name: 'CTRLSEQ', shipping_preference: 'NO_SHIPPING',
+              user_action: 'PAY_NOW', return_url: 'https://ctrlseq.com/intake?paypal=return',
+              cancel_url: 'https://ctrlseq.com/intake?paypal=cancel' } } },
+          }) }, 'C-' + order.id);
+          if (!providerId.test(remote.id || '')) throw new HttpError(409, 'Payment order requires merchant review.');
+          // Prefer:return=representation is a canonical authenticated response.
+          // Read again only when the provider actually returned a sparse body.
+          const unit = remote.purchase_units?.[0];
+          const complete = remote.intent !== undefined && unit?.amount !== undefined &&
+            unit.reference_id !== undefined && unit.custom_id !== undefined && unit.invoice_id !== undefined &&
+            unit.payee?.merchant_id !== undefined && remote.status !== undefined && Array.isArray(remote.links);
+          const canonical = freshCreate && complete ? remote : await api('/v2/checkout/orders/' + encodeURIComponent(remote.id));
+          const saved = await attachCreatedOrder(env, order, canonical);
+          return { saved, unapproved: ['CREATED', 'PAYER_ACTION_REQUIRED', 'SAVED'].includes(canonical.status) &&
+            !canonical.purchase_units[0].payments?.captures?.length };
+        })(),
+        notifyFormspree(env, order, false, context.timings),
+      ]);
+      if (created.status === 'rejected') throw created.reason;
+      if (notified.status === 'rejected') throw notified.reason;
+      order = created.value.saved;
+      canRedirect = created.value.unapproved && order.status !== 'paid';
     } finally { await release(); }
-    order = (await findOrder(env, accessHash))!;
-    if (await reconcile(env, order, api)) return paidResponse(context, (await findOrder(env, accessHash))!);
+    if (!canRedirect && await reconcile(env, order, api)) return paidResponse(context, (await findOrder(env, accessHash))!);
+  } else {
+    await notifyFormspree(env, order, false, context.timings);
   }
   if (!order.paypal_approval_url) throw new HttpError(409, 'Payment confirmation is pending. Please retry shortly.');
   // Revalidate persisted redirects too. Approval is never inferred from a browser callback.
