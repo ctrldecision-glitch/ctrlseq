@@ -72,20 +72,21 @@ try {
       const data = JSON.parse(options.body);
       window.apiRequests.push({url, data});
       const paid = localStorage.getItem('fixturePaid') === 'true';
+      const fixtureOrderId = localStorage.getItem('fixtureOrderId') || 'CS-fixture';
       const mode = localStorage.getItem('fixtureMode') || 'cancel';
       if (String(url).endsWith('/create')) {
         if (window.holdCreate) return new Promise(resolve => {window.releaseCreate = () => resolve(Response.json({error:'Interrupted test request'}, {status:502}));});
         if (mode === 'failure') return Promise.resolve(Response.json({error:'Payment service is unavailable. Your answers are saved. Please retry.'}, {status:502}));
-        return Promise.resolve(Response.json({orderId:'CS-fixture', status:paid?'paid':'ready', paypalOrderId:'PAYPALORDER0000001',
+        return Promise.resolve(Response.json({orderId:fixtureOrderId, status:paid?'paid':'ready', paypalOrderId:'PAYPALORDER0000001',
           approvalUrl:'https://www.sandbox.paypal.com/checkoutnow?token=PAYPALORDER0000001',amount:12450,currency:'USD'}));
       }
       if (String(url).endsWith('/capture')) {
-        if (mode === 'pending') return Promise.resolve(Response.json({orderId:'CS-fixture',status:'pending'}));
+        if (mode === 'pending') return Promise.resolve(Response.json({orderId:fixtureOrderId,status:'pending'}));
         if (data.paypalOrderId !== 'PAYPALORDER0000001') return Promise.resolve(Response.json({error:'Wrong order'}, {status:409}));
         localStorage.setItem('fixturePaid','true');
-        return Promise.resolve(Response.json({orderId:'CS-fixture',status:'paid'}));
+        return Promise.resolve(Response.json({orderId:fixtureOrderId,status:'paid'}));
       }
-      return Promise.resolve(Response.json({orderId:'CS-fixture',status:paid?'paid':'pending'}));
+      return Promise.resolve(Response.json({orderId:fixtureOrderId,status:paid?'paid':'pending'}));
     };
   ` });
   const origin = process.argv[2] || 'http://127.0.0.1:8788';
@@ -181,6 +182,35 @@ try {
     `);
     await eventually(() => evaluate('document.querySelector("[role=status]")?.textContent.includes("Payment received.")').catch(()=>false), 'successful verified payment');
     console.log(name + ' passed layout, toggles, Back restoration, cancellation, failure, reload recovery, pending capture, reconnect, and successful verification');
+  }
+  for (const [name,width,height] of [['desktop',1440,1000],['mobile',390,844]]) {
+    await call('Emulation.setDeviceMetricsOverride', {width,height,deviceScaleFactor:1,mobile:width<768});
+    await call('Page.navigate',{url:origin+'/intake'});
+    await eventually(()=>evaluate('!!document.querySelector("#email")').catch(()=>false),'legacy test page');
+    await evaluate(`
+      localStorage.clear();
+      localStorage.setItem('ctrlseq-intake-payment-v1',JSON.stringify({accessToken:'c'.repeat(64),submitted:true,
+        orderId:'CS-5d866eea0aa04a56ac8dbdf8ee2a7ced',answers:{landing_page_url:'https://example.com/',
+          ideal_buyer:'Saved historical audience',conversion_action:'Book a call',email:'intake@example.com'}}));
+      localStorage.setItem('fixtureOrderId','CS-PP-5d866eea0aa04a56ac8dbdf8ee2a7ced'); true;
+    `);
+    await call('Page.reload');
+    await eventually(()=>evaluate('document.querySelector("#buyer")?.value === "Saved historical audience"').catch(()=>false),'legacy answers');
+    assert.equal(await evaluate('document.querySelector("#buyer").readOnly'),true);
+    checkoutAction='cancel';
+    await evaluate('document.querySelector("button").click(); true');
+    await eventually(()=>evaluate('document.querySelector("[role=alert]")?.textContent.includes("Checkout closed")').catch(()=>false),'handoff cancellation');
+    const saved=await evaluate('JSON.parse(localStorage.getItem("ctrlseq-intake-payment-v1"))');
+    assert.equal(saved.orderId,'CS-PP-5d866eea0aa04a56ac8dbdf8ee2a7ced');
+    assert.equal(saved.accessToken,'c'.repeat(64));
+    assert.equal(saved.answers.ideal_buyer,'Saved historical audience');
+    assert.equal(await evaluate('document.querySelector("[role=status]") === null'),true);
+    checkoutAction='return';
+    await evaluate("localStorage.setItem('fixtureMode','success'); document.querySelector('button').click(); true");
+    await eventually(()=>evaluate('document.querySelector("[role=status]")?.textContent.includes("Payment received. Order CS-PP-5d866eea0aa04a56ac8dbdf8ee2a7ced")').catch(()=>false),'verified successor');
+    assert.equal(await evaluate('document.querySelector("button").disabled'),true);
+    assert.equal(await evaluate('typeof window.Razorpay'), 'undefined');
+    console.log(name+' passed saved Razorpay session handoff, preserved answers/capability, cancellation, retry and verified PayPal successor');
   }
   assert.deepEqual(exceptions, [], 'Unexpected browser runtime exceptions');
 } finally {

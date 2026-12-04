@@ -585,3 +585,132 @@ test('Razorpay checkout and webhook routes are retired without requiring or remo
   const f=fixture(); assert.equal((await f.call('webhook')).status,410); assert.equal((await f.call('verify')).status,410);
   assert.equal(f.state.apiCalls.length,0);
 });
+
+const historicalId = 'CS-5d866eea0aa04a56ac8dbdf8ee2a7ced';
+const successorId = 'CS-PP-5d866eea0aa04a56ac8dbdf8ee2a7ced';
+const historicalProviderId = 'order_U7XgAJxk9vcSJJ';
+async function seedHistorical(f, reviewed = true, changes = {}) {
+  const intake = JSON.stringify({landing_page_url:answers.landing_page_url,ideal_buyer:answers.ideal_buyer,
+    conversion_action:answers.conversion_action,cost_of_waiting:'',buyer_objections:'',restrictions:'',email:answers.email});
+  const accessHash = Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token))).toString('hex');
+  f.sql.prepare(`INSERT INTO orders (id, access_hash, intake_json, intake_email, created_at,
+    status, razorpay_order_id, formspree_status) VALUES (?, ?, ?, ?, ?, 'ready', ?, 'sent')`)
+    .run(historicalId,accessHash,intake,answers.email,1796293984040,historicalProviderId);
+  if (reviewed) f.env.PAYPAL_RECONCILED_LEGACY_ORDER = historicalId + ':' + historicalProviderId;
+  for (const [name,value] of Object.entries(changes)) f.sql.prepare('UPDATE orders SET '+name+' = ?').run(value);
+  return {...f.row()};
+}
+const successor = f => f.sql.prepare('SELECT * FROM orders WHERE id = ?').get(successorId);
+const captureSuccessor = f => f.call('capture',{orderId:successorId,paypalOrderId:orderId});
+
+test('reviewed failed-only Sandbox handoff preserves every historical field and the saved intake',async()=>{
+  const f=fixture(); const original=await seedHistorical(f);
+  const result=await f.call('create',{answers,orderId:historicalId});
+  assert.equal(result.status,200); assert.equal(result.body.orderId,successorId);
+  assert.deepEqual({...f.row()},original);
+  assert.equal(successor(f).payment_provider,'paypal'); assert.equal(successor(f).paypal_environment,'sandbox');
+  assert.equal(successor(f).intake_json,original.intake_json); assert.equal(successor(f).intake_email,original.intake_email);
+  assert.notEqual(successor(f).access_hash,original.access_hash);
+  assert.equal(f.sql.prepare('SELECT count(*) AS n FROM orders').get().n,2);
+  assert.equal(f.state.creates,1);
+  assert.equal(f.state.notifications[0].ctrlseq_order_id,successorId);
+  assert.equal(f.state.notifications[0].previous_ctrlseq_order_id,historicalId);
+  assert.equal(f.remote.purchase_units[0].invoice_id,successorId);
+  assert.equal((await f.create()).status,200); assert.equal(f.state.creates,1);
+});
+test('unreviewed or mismatched operator approval cannot release a historical order',async()=>{
+  const f=fixture(); const original=await seedHistorical(f,false);
+  for (const approved of [undefined,'',historicalId+':order_other','CS-other:'+historicalProviderId]) {
+    f.env.PAYPAL_RECONCILED_LEGACY_ORDER=approved;
+    assert.equal((await f.call('create',{answers,reconciled:true,releaseLegacy:true})).status,409);
+    assert.equal(successor(f),undefined); assert.deepEqual({...f.row()},original);
+  }
+  assert.equal(f.state.apiCalls.length,0); assert.equal(f.state.notifications.length,0);
+});
+for (const [name,changes] of [
+  ['ambiguous create',{status:'creating'}], ['missing provider order',{razorpay_order_id:null}],
+  ['provider payment ID',{razorpay_payment_id:'pay_existing'}], ['payment timestamp',{paid_at:123}],
+  ['payment email',{payment_email:'other@example.com'}], ['paid notification',{formspree_paid_status:'sent'}],
+  ['changed outstanding balance',{outstanding_balance:12450}],
+  ['PayPal create attempt',{paypal_create_attempted_at:123}], ['PayPal capture attempt',{paypal_capture_attempted_at:123}],
+  ['existing PayPal order',{paypal_order_id:orderId}], ['existing PayPal capture',{paypal_capture_id:captureId}],
+  ['existing PayPal merchant',{paypal_merchant_id:merchantId}],
+]) test('a reviewed handoff still rejects '+name,async()=>{
+  const f=fixture(); const original=await seedHistorical(f,true,changes);
+  assert.equal((await f.create()).status,409); assert.equal(successor(f),undefined);
+  assert.deepEqual({...f.row()},original); assert.equal(f.state.apiCalls.length,0);
+});
+test('a historical paid order returns its existing confirmation and never opens a replacement checkout',async()=>{
+  const f=fixture(); const original=await seedHistorical(f,true,{status:'paid',razorpay_payment_id:'pay_existing',paid_at:123,outstanding_balance:12450,formspree_paid_status:'sent'});
+  const result=await f.create(); assert.equal(result.status,200); assert.equal(result.body.status,'paid');
+  assert.equal(result.body.orderId,historicalId); assert.equal(successor(f),undefined);
+  assert.deepEqual({...f.row()},original); assert.equal(f.state.apiCalls.length,0);
+});
+test('concurrent handoffs create one successor and one provider order while enforcing normal new-order quotas',async()=>{
+  const f=fixture(); const original=await seedHistorical(f);
+  await Promise.all([f.create(),f.create(),f.create()]);
+  assert.equal((await f.create()).status,200); assert.equal(f.state.creates,1);
+  assert.equal(f.sql.prepare('SELECT count(*) AS n FROM orders').get().n,2);
+  assert.equal(f.state.notifications.length,1); assert.deepEqual({...f.row()},original);
+  assert.ok(f.sql.prepare("SELECT count FROM payment_rate_limits WHERE key='new:global'").get().count>=1);
+  f.sql.prepare("UPDATE payment_rate_limits SET count=100 WHERE key LIKE 'new:%'").run();
+  assert.equal((await f.create()).status,200); assert.equal(f.state.creates,1);
+});
+test('a new handoff cannot bypass an exhausted global quota',async()=>{
+  const f=fixture(); await seedHistorical(f);
+  f.sql.prepare('INSERT INTO payment_rate_limits(key,window_start,count) VALUES (?,?,100)')
+    .run('new:global',Math.floor(Date.now()/3600000)*3600000);
+  assert.equal((await f.create()).status,429); assert.equal(successor(f),undefined); assert.equal(f.state.apiCalls.length,0);
+});
+test('lost handoff/create response recovers the same successor and provider key without changing history',async()=>{
+  const f=fixture(); const original=await seedHistorical(f); f.state.lostCreate=true;
+  assert.equal((await f.create()).status,503);
+  assert.equal((await f.call('status',{orderId:historicalId})).body.orderId,successorId);
+  assert.equal((await f.create()).status,200); assert.equal(f.state.creates,1);
+  assert.equal(f.state.createPosts,2); assert.deepEqual({...f.row()},original);
+});
+test('the successor retains full capture verification, different-email matching and single notification semantics',async()=>{
+  const f=fixture(); const original=await seedHistorical(f); await f.create();
+  f.capture({payee:{merchant_id:'OTHER00000001'}});
+  assert.equal((await captureSuccessor(f)).status,409); assert.notEqual(successor(f).status,'paid');
+  f.capture(); assert.equal((await captureSuccessor(f)).body.status,'paid');
+  const paidAt=successor(f).paid_at;
+  assert.equal(await f.webhook(),200); await captureSuccessor(f);
+  assert.equal(successor(f).paid_at,paidAt); assert.equal(successor(f).payment_email,'payment@example.com');
+  assert.equal(successor(f).outstanding_balance,12450); assert.deepEqual({...f.row()},original);
+  const notifications=f.state.notifications.filter(n=>n.payment_status==='paid');
+  assert.equal(notifications.length,1); assert.equal(notifications[0].ctrlseq_order_id,successorId);
+  assert.equal(notifications[0].previous_ctrlseq_order_id,historicalId);
+});
+test('successor status aliases require the private capability and never weaken capture ownership',async()=>{
+  const f=fixture(); await seedHistorical(f); await f.create();
+  assert.equal((await f.call('status',{orderId:historicalId,accessToken:'b'.repeat(64)})).status,404);
+  assert.equal((await f.call('status',{orderId:'CS-other'})).status,404);
+  assert.equal((await f.call('capture',{orderId:historicalId,paypalOrderId:orderId})).status,404);
+  assert.equal((await f.call('capture',{orderId:successorId,paypalOrderId:'OTHERORDER0000001'})).status,409);
+  f.capture();
+  const result=await f.call('status',{orderId:historicalId});
+  assert.equal(result.body.status,'paid'); assert.equal(result.body.orderId,successorId);
+});
+test('existing successor remains recoverable after the one-time operator exception is removed',async()=>{
+  const f=fixture(); await seedHistorical(f); await f.create(); delete f.env.PAYPAL_RECONCILED_LEGACY_ORDER;
+  assert.equal((await f.create()).body.orderId,successorId); f.capture();
+  assert.equal((await captureSuccessor(f)).body.status,'paid'); assert.equal(f.state.creates,1);
+});
+test('new recorded legacy payment evidence blocks successor capture instead of charging again',async()=>{
+  const f=fixture(); await seedHistorical(f); await f.create(); f.remote.status='APPROVED';
+  f.sql.prepare('UPDATE orders SET razorpay_payment_id=? WHERE id=?').run('pay_late',historicalId);
+  assert.equal((await captureSuccessor(f)).status,409); assert.equal(f.state.capturePosts,0);
+  assert.notEqual(successor(f).status,'paid');
+});
+test('changed intake answers cannot use an approved handoff',async()=>{
+  const f=fixture(); const original=await seedHistorical(f);
+  assert.equal((await f.call('create',{answers:{...answers,ideal_buyer:'Changed'}})).status,409);
+  assert.equal(successor(f),undefined); assert.deepEqual({...f.row()},original); assert.equal(f.state.creates,0);
+});
+
+test('status alias logic never accepts missing or null IDs for ordinary PayPal orders',async()=>{
+  const f=fixture(); await f.create();
+  assert.equal((await f.call('status',{})).status,404);
+  assert.equal((await f.call('status',{orderId:null})).status,404);
+});

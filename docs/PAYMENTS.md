@@ -14,6 +14,7 @@ Cloudflare Pages project: `ctrlseq`. Production D1 binding: `DB`, database `ctrl
 | `PAYPAL_CLIENT_SECRET` | Encrypted Pages Production secret, from the same Sandbox app. Already configured by the merchant. |
 | `PAYPAL_MERCHANT_ID` | Non-secret Wrangler variable, already set to `FESCZ97LPB4QE`, the Sandbox Business account attached to that app. |
 | `PAYPAL_WEBHOOK_ID` | Encrypted Pages Production secret containing the webhook **ID** created in that same Sandbox app. This is not a signing secret. |
+| `PAYPAL_RECONCILED_LEGACY_ORDER` | Optional non-secret Wrangler setting for the single merchant-reviewed failed-only Sandbox handoff below. Already included for that exact order; not accepted from customer requests. |
 
 Do not use `VITE_*` variables for credentials. Keep the existing Razorpay secrets and historical records; the active checkout does not read or use those credentials. No PayPal credential is needed by the scheduled notification Worker, which has only the same `DB` binding.
 
@@ -36,7 +37,42 @@ Do not use `VITE_*` variables for credentials. Keep the existing Razorpay secret
 6. Formspree: open form `mljbqbjn`, configure its email notification recipients, and verify intake and paid submissions arrive. They share `ctrlseq_order_id`; paid submissions include `notification_id=paid:<CS-ID>`, `payment_provider=paypal`, both provider IDs, USD 124.50 paid and USD 124.50 outstanding. These are the supported merchant email notifications. PayPal Sandbox account notifications can be inspected in Developer Dashboard under Testing Tools / Sandbox Notifications; Sandbox messages are not dependable real-inbox delivery.
 7. Use a **separate Sandbox Personal buyer account**, not the merchant account, to complete one payment at `https://ctrlseq.com/intake`. Check the Sandbox transaction, D1 and Formspree against the same CS order ID. Test cancellation, a failed/declined payment, differing buyer/intake emails, refresh and a disconnected return. Inspect webhook delivery history and resend a completed event to confirm no second charge or paid notification. This account-level acceptance test requires the merchant's Sandbox setup and has not been replaced by the mocked automated tests.
 
-The old Razorpay routes `/api/payments/webhook` and `/api/payments/verify` return HTTP 410. Disable the old Razorpay webhook delivery in its Test Mode dashboard after transition to avoid pointless retries. Do not delete its credentials or history. Pending Razorpay orders require merchant reconciliation before any new PayPal order is attempted; they are deliberately not converted automatically.
+The old Razorpay routes `/api/payments/webhook` and `/api/payments/verify` return HTTP 410. Disable the old Razorpay webhook delivery in its Test Mode dashboard after transition to avoid pointless retries. Do not delete its credentials or history. Unreviewed Razorpay orders require merchant reconciliation before any new PayPal order is attempted. The narrowly reviewed Sandbox handoff below is the only exception; no historical row is converted or deleted.
+
+## Reviewed Sandbox checkout handoff
+
+The original browser key `ctrlseq-intake-payment-v1` survived the provider switch. Its private capability still matched the historical Razorpay row, so Checkout returned the merchant-review error before any PayPal API request. Clearing browser storage or relabeling the historical row is not the recovery mechanism.
+
+The merchant verified this specific order in Razorpay Test Mode: `order_U7XgAJxk9vcSJJ` was **Attempted**, USD 124.50 total, USD 0.00 paid, with exactly one **Failed** payment and no authorized, captured or pending payments. This is merchant-supplied reconciliation evidence, not an automated Razorpay API check. Its reviewed pair is recorded in the server-only Wrangler setting:
+
+```text
+PAYPAL_RECONCILED_LEGACY_ORDER=CS-5d866eea0aa04a56ac8dbdf8ee2a7ced:order_U7XgAJxk9vcSJJ
+```
+
+On the next authenticated `create` request with the same saved answers, the server can create exactly one separate PayPal Sandbox successor:
+
+| Historical record, preserved unchanged | PayPal successor |
+| --- | --- |
+| `CS-5d866eea0aa04a56ac8dbdf8ee2a7ced` | `CS-PP-5d866eea0aa04a56ac8dbdf8ee2a7ced` |
+
+The successor has its own provider-scoped capability hash, creation timestamp and PayPal IDs. Its deterministic CS ID and unique hash make concurrent retries resolve to the same row and PayPal request key. It consumes the normal new-order quotas; later retries reuse it. Paid, ambiguous, mismatched, partially paid or unreviewed legacy rows cannot use this exception. New recorded payment evidence on the legacy row blocks an unpaid successor's capture. Existing PayPal merchant, amount, currency, ownership, completed-capture checks and notification fencing remain mandatory.
+
+Formspree receives the successor CS ID and `previous_ctrlseq_order_id` linking to the historical intake. PayPal's invoice/custom/reference IDs all use the successor CS ID. A stale browser status request can recover that successor using the original private capability even if the creation reply was lost. Capture still requires the successor's exact CS ID and stored PayPal order ID. Existing successful PayPal sessions are not reset. No new database migration, secret, browser-storage reset, UI change or Razorpay customer checkout is required.
+
+Reload `/intake` in the same browser and retry the existing button. Answers stay saved. Once a successor exists, it remains recoverable if this one-time Wrangler exception is removed. Do not generalize the setting to other orders without verifying their provider-side payment state. This reviewed Sandbox exception is not a procedure for migrating unresolved live payments.
+
+To check both records in authenticated D1 Console:
+
+```sql
+SELECT id, payment_provider, status, razorpay_order_id, razorpay_payment_id,
+       paypal_order_id, paypal_capture_id, amount, currency, outstanding_balance,
+       created_at, paid_at, formspree_status, formspree_paid_status
+FROM orders
+WHERE id IN (
+  'CS-5d866eea0aa04a56ac8dbdf8ee2a7ced',
+  'CS-PP-5d866eea0aa04a56ac8dbdf8ee2a7ced'
+);
+```
 
 ## Apply the new migration safely
 
@@ -154,7 +190,7 @@ Webhook processing reads a bounded original UTF-8 body and forwards its parsed e
 
 Create and capture each have their own stable `PayPal-Request-Id` derived from the CS ID, two-minute D1 leases and first-attempt timestamps. Concurrent requests reuse the same provider order and capture key. After a lost create reply, retries repeat the same payload/key; a signed webhook can recover an existing ambiguous association from canonical ownership metadata. A lost capture reply triggers canonical API reads before confirmation. A pending capture is not recaptured. The code stops new ambiguous create/capture POSTs after **five hours**, safely inside PayPal's documented default six-hour idempotency retention. Completed captures can still be reconciled after that cutoff. Never reset attempt timestamps, generate replacement keys or change a stuck order to a fresh provider while its outcome is uncertain. Investigate the CS invoice ID in PayPal before making a merchant correction.
 
-Intake answers remain saved and read-only after submission. Cancellation, approval return, refresh, focus and reconnection all reuse the stored order. A persisted page restored with Browser Back releases the outgoing checkout busy state so the same order can be retried. The browser removes PayPal return query parameters and never treats them as payment proof. Clearing local storage, changing devices or losing the capability removes automatic customer recovery; contact CTRLSEQ with the CS order ID before starting a replacement. Old pending Razorpay sessions stay blocked for merchant review. Historical paid Razorpay rows and their notification recovery remain intact.
+Intake answers remain saved and read-only after submission. Cancellation, approval return, refresh, focus and reconnection all reuse the stored order. A persisted page restored with Browser Back releases the outgoing checkout busy state so the same order can be retried. The browser removes PayPal return query parameters and never treats them as payment proof. Clearing local storage, changing devices or losing the capability removes automatic customer recovery; contact CTRLSEQ with the CS order ID before starting a replacement. Unreviewed old Razorpay sessions stay blocked for merchant review. The explicitly reconciled Sandbox order can use the separate successor described above. Historical paid Razorpay rows and their notification recovery remain intact.
 
 Atomic D1 fixed-window abuse limits are unchanged: 30 create requests/minute/network, five new orders/hour/network, three new orders/hour/normalized intake email and 100 new orders/hour globally. Token rotation and spoofed forwarding headers cannot bypass them. Network identity uses only Cloudflare-overwritten `CF-Connecting-IP`, with IPv6 /64 aggregation, IPv4-mapped normalization and preserved `CF-Connecting-IPv6` for Pseudo IPv4. Missing/malformed public edge identity fails closed. Keys are peppered hashes; changing the provider secret resets network/email hash buckets once, but the global quota remains. Existing-order retries do not consume new-order quotas; status/capture can finish when creation quotas are exhausted. Fixed windows permit boundary bursts; shared networks and distributed attacks can exhaust quotas. Optional Cloudflare edge rate limits can reduce request costs without changing payment authorization. Never challenge webhook delivery.
 

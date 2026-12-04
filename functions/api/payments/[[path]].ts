@@ -10,12 +10,19 @@ export interface Env {
   PAYPAL_CLIENT_SECRET: string;
   PAYPAL_MERCHANT_ID: string;
   PAYPAL_WEBHOOK_ID: string;
+  PAYPAL_RECONCILED_LEGACY_ORDER?: string;
 }
 interface Context { request: Request; env: Env; waitUntil?(work: Promise<unknown>): void }
 interface Order {
   id: string;
   intake_json: string;
   intake_email: string;
+  payment_email: string | null;
+  paid_at: number | null;
+  amount: number;
+  currency: string;
+  total: number;
+  outstanding_balance: number;
   razorpay_order_id: string | null;
   razorpay_payment_id: string | null;
   payment_provider: 'razorpay' | 'paypal';
@@ -113,8 +120,35 @@ function paypal(env: Env): PayPalAPI {
     return response.json();
   };
 }
+function previousOrderId(order: Order) {
+  const match = /^CS-PP-([a-f0-9]{32})$/.exec(order.id);
+  return match ? 'CS-' + match[1] : null;
+}
+async function paypalAccessHash(accessHash: string) {
+  return hash('ctrlseq:paypal:sandbox:handoff:v1|' + accessHash);
+}
 async function findOrder(env: Env, accessHash: string) {
-  return env.DB.prepare('SELECT * FROM orders WHERE access_hash = ?').bind(accessHash).first<Order>();
+  // An authorized handoff has its own provider-scoped row. The legacy row and
+  // capability hash remain intact. Lookup also recovers a lost create response.
+  const current = await env.DB.prepare('SELECT * FROM orders WHERE access_hash = ?')
+    .bind(await paypalAccessHash(accessHash)).first<Order>();
+  return current || env.DB.prepare('SELECT * FROM orders WHERE access_hash = ?').bind(accessHash).first<Order>();
+}
+function legacyHasNoRecordedPayment(order: Order) {
+  return /^CS-[a-f0-9]{32}$/.test(order.id) && order.payment_provider === 'razorpay' && order.status === 'ready' &&
+    /^order_[A-Za-z0-9]+$/.test(order.razorpay_order_id || '') && order.razorpay_payment_id === null &&
+    order.payment_email === null && order.paid_at === null && order.formspree_paid_status === 'pending' &&
+    order.amount === amount && order.currency === currency && order.total === 24900 && order.outstanding_balance === 24900 &&
+    order.paypal_order_id === null && order.paypal_capture_id === null && order.paypal_environment === null &&
+    order.paypal_merchant_id === null && order.paypal_approval_url === null &&
+    order.paypal_create_attempted_at === 0 && order.paypal_capture_attempted_at === 0;
+}
+function requireReconciledLegacy(order: Order, env: Env) {
+  // This operator-reviewed Sandbox exception is never a browser-controlled reset.
+  // A null D1 payment ID alone is not evidence that an old order is unpaid.
+  if (env.PAYPAL_RECONCILED_LEGACY_ORDER !== order.id + ':' + order.razorpay_order_id || !legacyHasNoRecordedPayment(order)) {
+    throw new HttpError(409, 'This order requires merchant review. Please contact CTRLSEQ before making another payment.');
+  }
 }
 function requirePayPal(order: Order, env: Env) {
   if (order.payment_provider !== 'paypal' || order.paypal_environment !== 'sandbox' ||
@@ -191,6 +225,13 @@ async function claimProvider(env: Env, order: Order, kind: 'create' | 'capture')
 async function reconcile(env: Env, order: Order, api: PayPalAPI) {
   if (order.status === 'paid') return true; // Includes verified historical Razorpay rows.
   requirePayPal(order, env);
+  const previousId = previousOrderId(order);
+  if (previousId) {
+    const legacy = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(previousId).first<Order>();
+    if (!legacy || !legacyHasNoRecordedPayment(legacy)) {
+      throw new HttpError(409, 'This order requires merchant review. Please contact CTRLSEQ before making another payment.');
+    }
+  }
   if (!order.paypal_order_id) return false;
   let remote = await api('/v2/checkout/orders/' + encodeURIComponent(order.paypal_order_id));
   checkProviderOrder(order, remote, env);
@@ -238,6 +279,7 @@ async function notifyFormspree(env: Pick<Env, 'DB'>, order: Order, paid = false)
         payment_status: paid ? 'paid' : 'pending', amount_due: paid ? '0.00' : '124.50', currency, total: '249.00',
         amount_paid: paid ? '124.50' : '0.00', outstanding_balance: paid ? '124.50' : '249.00',
         payment_provider: claimed.payment_provider || 'razorpay',
+        ...(previousOrderId(claimed) ? { previous_ctrlseq_order_id: previousOrderId(claimed) } : {}),
         paypal_order_id: claimed.paypal_order_id, paypal_capture_id: claimed.paypal_capture_id,
         paypal_merchant_id: claimed.paypal_merchant_id, paypal_environment: claimed.paypal_environment,
         razorpay_order_id: claimed.razorpay_order_id, razorpay_payment_id: claimed.razorpay_payment_id }),
@@ -337,16 +379,28 @@ async function create(context: Context, data: Record<string, any>, accessHash: s
   const { env } = context;
   const answers = validateIntake(data.answers || {});
   const intake = JSON.stringify(answers);
-  if (!await findOrder(env, accessHash)) {
+  let existing = await findOrder(env, accessHash);
+  let targetHash = accessHash;
+  let targetId = 'CS-' + crypto.randomUUID().replaceAll('-', '');
+  if (existing?.payment_provider === 'razorpay' && existing.status !== 'paid') {
+    if (existing.intake_json !== intake) throw new HttpError(409, 'This order already has saved answers. Restore them before retrying.');
+    requireReconciledLegacy(existing, env);
+    // Stable ID + unique scoped hash give this reconciled intake one PayPal
+    // successor across tabs, retries and lost replies, without changing history.
+    targetId = 'CS-PP-' + existing.id.slice(3);
+    targetHash = await paypalAccessHash(accessHash);
+    existing = await env.DB.prepare('SELECT * FROM orders WHERE access_hash = ?').bind(targetHash).first<Order>();
+  }
+  if (!existing) {
     await consumeLimit(env, 'new:network:' + network, 3600000, 5);
     const emailKey = await hash(env.PAYPAL_CLIENT_SECRET + '|email|' + answers.email.toLowerCase());
     await consumeLimit(env, 'new:email:' + emailKey, 3600000, 3);
     await consumeLimit(env, 'new:global', 3600000, 100);
+    await env.DB.prepare(`INSERT INTO orders (id, access_hash, intake_json, intake_email, created_at,
+      payment_provider, paypal_environment, paypal_merchant_id)
+      VALUES (?, ?, ?, ?, ?, 'paypal', 'sandbox', ?) ON CONFLICT(access_hash) DO NOTHING`)
+      .bind(targetId, targetHash, intake, answers.email, Date.now(), env.PAYPAL_MERCHANT_ID).run();
   }
-  await env.DB.prepare(`INSERT INTO orders (id, access_hash, intake_json, intake_email, created_at,
-    payment_provider, paypal_environment, paypal_merchant_id)
-    VALUES (?, ?, ?, ?, ?, 'paypal', 'sandbox', ?) ON CONFLICT(access_hash) DO NOTHING`)
-    .bind('CS-' + crypto.randomUUID().replaceAll('-', ''), accessHash, intake, answers.email, Date.now(), env.PAYPAL_MERCHANT_ID).run();
   let order = (await findOrder(env, accessHash))!;
   if (order.intake_json !== intake) throw new HttpError(409, 'This order already has saved answers. Restore them before retrying.');
   if (await reconcile(env, order, api)) return paidResponse(context, (await findOrder(env, accessHash))!);
@@ -451,7 +505,12 @@ export async function onRequest(context: Context) {
     const accessHash = await hash(data.accessToken);
     if (path.endsWith('/create')) return await create(context, data, accessHash, network, api);
     const order = await findOrder(env, accessHash);
-    if (!order || order.id !== data.orderId) throw new HttpError(404, 'Order not found.');
+    // A browser may still hold the legacy ID if the handoff response was lost.
+    // Status can resolve that alias only with the original private capability.
+    const previousId = order ? previousOrderId(order) : null;
+    const handoffStatus = path.endsWith('/status') && order?.payment_provider === 'paypal' &&
+      previousId !== null && previousId === data.orderId;
+    if (!order || (order.id !== data.orderId && !handoffStatus)) throw new HttpError(404, 'Order not found.');
     if (path.endsWith('/capture') && (!providerId.test(data.paypalOrderId || '') || data.paypalOrderId !== order.paypal_order_id)) {
       throw new HttpError(409, 'Payment order could not be verified.');
     }
