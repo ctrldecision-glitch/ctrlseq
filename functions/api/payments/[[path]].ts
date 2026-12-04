@@ -12,7 +12,8 @@ export interface Env {
   PAYPAL_WEBHOOK_ID: string;
   PAYPAL_RECONCILED_LEGACY_ORDER?: string;
 }
-interface Context { request: Request; env: Env; waitUntil?(work: Promise<unknown>): void }
+interface Context { request: Request; env: Env; waitUntil?(work: Promise<unknown>): void; timings?: Timings }
+type Timings = Record<string, { duration: number; count: number }>;
 interface Order {
   id: string;
   intake_json: string;
@@ -52,6 +53,29 @@ function json(data: unknown, status = 200, headers: Record<string, string> = {})
     'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
   } });
+}
+async function measured<T>(timings: Timings | undefined, name: string, work: () => Promise<T>) {
+  const start = performance.now();
+  try { return await work(); }
+  finally {
+    if (timings) {
+      const metric = timings[name] ||= { duration: 0, count: 0 };
+      metric.duration += performance.now() - start;
+      metric.count++;
+    }
+  }
+}
+function timedDatabase(db: Env['DB'], timings: Timings): Env['DB'] {
+  return { prepare(sql) {
+    let inner = db.prepare(sql);
+    const statement: Statement = {
+      bind(...values) { inner = inner.bind(...values); return statement; },
+      first<T>() { return measured(timings, 'd1', () => inner.first<T>()); },
+      all<T>() { return measured(timings, 'd1', () => inner.all<T>()); },
+      run() { return measured(timings, 'd1', () => inner.run()); },
+    };
+    return statement;
+  } };
 }
 async function hash(value: string) {
   return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(value))),
@@ -97,10 +121,10 @@ function validateIntake(input: Record<string, unknown>) {
 const paypalBase = 'https://api-m.sandbox.paypal.com';
 const providerId = /^[A-Z0-9]{10,32}$/;
 const retryHorizon = 5 * 60 * 60 * 1000; // PayPal retains request IDs for six hours.
-function paypal(env: Env): PayPalAPI {
+function paypal(env: Env, timings?: Timings): PayPalAPI {
   let token: Promise<string> | undefined;
   return async (path, init = {}, requestId) => {
-    token ||= (async () => {
+    token ||= measured(timings, 'paypal_auth', async () => {
       const response = await fetch(paypalBase + '/v1/oauth2/token', {
         method: 'POST', headers: { Authorization: 'Basic ' + btoa(env.PAYPAL_CLIENT_ID + ':' + env.PAYPAL_CLIENT_SECRET),
           'Content-Type': 'application/x-www-form-urlencoded' },
@@ -110,14 +134,20 @@ function paypal(env: Env): PayPalAPI {
       const data = await response.json() as { access_token?: string };
       if (!data.access_token) throw new HttpError(502, 'Sandbox payments are unavailable. Please retry.');
       return data.access_token;
-    })();
-    const response = await fetch(paypalBase + path, {
-      ...init, headers: { Authorization: 'Bearer ' + await token, 'Content-Type': 'application/json',
-        Prefer: 'return=representation', ...(requestId ? { 'PayPal-Request-Id': requestId } : {}) },
-      signal: AbortSignal.timeout(15000),
     });
-    if (!response.ok) throw new HttpError(502, 'Payment service is unavailable. Your answers are saved. Please retry.');
-    return response.json();
+    const accessToken = await token;
+    const name = path.endsWith('/capture') ? 'paypal_capture' :
+      path.endsWith('/v2/checkout/orders') ? 'paypal_create' :
+      path.endsWith('/verify-webhook-signature') ? 'paypal_verify' : 'paypal_read';
+    return measured(timings, name, async () => {
+      const response = await fetch(paypalBase + path, {
+        ...init, headers: { Authorization: 'Bearer ' + accessToken, 'Content-Type': 'application/json',
+          Prefer: 'return=representation', ...(requestId ? { 'PayPal-Request-Id': requestId } : {}) },
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!response.ok) throw new HttpError(502, 'Payment service is unavailable. Your answers are saved. Please retry.');
+      return response.json();
+    });
   };
 }
 function previousOrderId(order: Order) {
@@ -255,7 +285,7 @@ function confirmation(order: Order) {
 
 // Claims and fenced acknowledgements coordinate webhooks, callbacks, and recovery.
 // Formspree delivery still has an unavoidable send/ack crash window.
-async function notifyFormspree(env: Pick<Env, 'DB'>, order: Order, paid = false) {
+async function notifyFormspree(env: Pick<Env, 'DB'>, order: Order, paid = false, timings?: Timings) {
   const statusColumn = paid ? 'formspree_paid_status' : 'formspree_status';
   const leaseColumn = paid ? 'formspree_paid_lease_until' : 'formspree_lease_until';
   const tokenColumn = paid ? 'formspree_paid_lease_token' : 'formspree_lease_token';
@@ -272,7 +302,7 @@ async function notifyFormspree(env: Pick<Env, 'DB'>, order: Order, paid = false)
     throw new HttpError(409, 'Your order is being prepared. Please retry shortly.');
   }
   try {
-    const response = await fetch('https://formspree.io/f/mljbqbjn', {
+    const response = await measured(timings, 'formspree', () => fetch('https://formspree.io/f/mljbqbjn', {
       method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify({ ...JSON.parse(claimed.intake_json), ctrlseq_order_id: claimed.id,
         notification_id: (paid ? 'paid:' : 'intake:') + claimed.id,
@@ -284,7 +314,7 @@ async function notifyFormspree(env: Pick<Env, 'DB'>, order: Order, paid = false)
         paypal_merchant_id: claimed.paypal_merchant_id, paypal_environment: claimed.paypal_environment,
         razorpay_order_id: claimed.razorpay_order_id, razorpay_payment_id: claimed.razorpay_payment_id }),
       signal: AbortSignal.timeout(15000),
-    });
+    }));
     if (!response.ok) throw new HttpError(502, 'Your answers are saved. Please retry to continue to payment.');
     await env.DB.prepare(`UPDATE orders SET ${statusColumn} = 'sent'
       WHERE id = ? AND ${tokenColumn} = ?`).bind(order.id, leaseToken).run();
@@ -404,7 +434,7 @@ async function create(context: Context, data: Record<string, any>, accessHash: s
   let order = (await findOrder(env, accessHash))!;
   if (order.intake_json !== intake) throw new HttpError(409, 'This order already has saved answers. Restore them before retrying.');
   if (await reconcile(env, order, api)) return paidResponse(context, (await findOrder(env, accessHash))!);
-  await notifyFormspree(env, order);
+  await notifyFormspree(env, order, false, context.timings);
   if (!order.paypal_order_id) {
     const release = await claimProvider(env, order, 'create');
     try {
@@ -476,7 +506,7 @@ async function webhook(request: Request, env: Env, api: PayPalAPI) {
   await notifyFormspree(env, paidOrder!, true);
   return json({ received: true });
 }
-export async function onRequest(context: Context) {
+async function handleRequest(context: Context) {
   const { request, env } = context;
   try {
     const path = new URL(request.url).pathname;
@@ -487,7 +517,7 @@ export async function onRequest(context: Context) {
         !/^[A-Z0-9]{13}$/.test(env.PAYPAL_MERCHANT_ID || '') || !/^[A-Za-z0-9-]{5,64}$/.test(env.PAYPAL_WEBHOOK_ID || '')) {
       throw new HttpError(503, 'Sandbox payments are not configured. Please contact CTRLSEQ.');
     }
-    const api = paypal(env);
+    const api = paypal(env, context.timings);
     if (path === '/api/payments/paypal/webhook') return await webhook(request, env, api);
     if (request.headers.get('origin') !== new URL(request.url).origin ||
         !request.headers.get('content-type')?.startsWith('application/json')) throw new HttpError(403, 'Request rejected.');
@@ -524,4 +554,18 @@ export async function onRequest(context: Context) {
       error.retryAfter ? { 'Retry-After': String(error.retryAfter) } : {});
     return json({ error: 'Your order could not be confirmed. Please retry shortly.' }, 503);
   }
+}
+
+// Aggregate timings only: no secrets, identifiers, answers, URLs or provider bodies.
+export async function onRequest(context: Context) {
+  const start = performance.now();
+  const timings: Timings = {};
+  const env = { ...context.env, ...(context.env.DB ? { DB: timedDatabase(context.env.DB, timings) } : {}) };
+  const response = await handleRequest({ request: context.request, env, timings,
+    waitUntil: context.waitUntil ? work => context.waitUntil!(work) : undefined });
+  const metrics = Object.entries(timings).map(([name, metric]) =>
+    `${name};dur=${metric.duration.toFixed(1)};desc="${metric.count} calls"`);
+  metrics.push(`checkout;dur=${(performance.now() - start).toFixed(1)}`);
+  response.headers.set('Server-Timing', metrics.join(', '));
+  return response;
 }
