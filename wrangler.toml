@@ -8,3 +8,6 @@ binding = "DB"
 database_name = "ctrlseq-orders"
 database_id = "e6ddc947-6eca-4170-89cf-8832a3e511e4"
 migrations_dir = "migrations"
+
+[vars]
+PAYPAL_MERCHANT_ID = "FESCZ97LPB4QE"

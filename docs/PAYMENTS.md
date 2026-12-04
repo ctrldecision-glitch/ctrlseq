@@ -1,129 +1,187 @@
-# CTRLSEQ test payments
+# CTRLSEQ PayPal Sandbox payments
 
-The integration accepts Razorpay test keys only. It creates a USD 124.50 deposit order, verifies server-side capture, and tracks the remaining USD 124.50 balance. Total service price is USD 249.00. Enabling live payments requires a separate reviewed code change and explicit authorization.
+PayPal Checkout is the sole active provider. The existing button opens PayPal's hosted approval page, using the official Orders v2 API. Approval alone is never payment confirmation. The server captures and independently verifies the completed payment before showing success. Total: USD 249.00. Deposit: USD 124.50. Remaining after delivery: USD 124.50.
 
-## Setup checklist
+The API host is hardcoded to `https://api-m.sandbox.paypal.com`; approval redirects accept only `https://www.sandbox.paypal.com`. There is no live-mode environment switch. Live credentials cannot authenticate against the Sandbox API. Enabling live payments requires a separately authorized code change. No credentials, access tokens, card details or provider error bodies are logged or returned to the browser.
 
-1. In the Razorpay Dashboard, switch to Test Mode and generate a test API key pair. Confirm that your merchant account supports USD orders and international payments. Configure automatic capture in Payment Capture settings. An authorized payment stays pending until Razorpay reports it captured.
-2. Create a D1 database with the commands below. Replace the explicit database ID placeholder in wrangler.toml with the real ID. Bind it as DB for the Pages environment being deployed. Use a separate D1 database and test secrets for preview deployments.
-3. Set RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, and RAZORPAY_WEBHOOK_SECRET as encrypted server-side secrets under the Pages project's Settings, Variables and Secrets. Set the webhook secret to a securely generated value you also enter in Razorpay. Redeploy after changes. The key ID is returned to Checkout as required by Razorpay. The key secret and webhook secret stay server-side. VITE_* variables must never contain secrets.
-4. Apply the migration to the selected remote database before deploying. Build with npm run build and deploy through Pages Git integration or the Wrangler command below from the repository root so Pages includes functions/.
-5. In Razorpay Test Mode, add an active webhook for https://ctrlseq.com/api/payments/webhook with the matching webhook secret. Subscribe to payment.captured and order.paid. Use the corresponding HTTPS hostname when testing a preview. Inspect webhook deliveries and retry failed deliveries after correcting configuration.
-6. In Formspree, open form mljbqbjn and configure its email notification recipients. Confirm both intake and paid notifications arrive. The server sends the existing intake answers with ctrlseq_order_id and payment_status=pending before opening Checkout. A verified capture webhook sends a second submission with the same ID and payment_status=paid, amount_paid=124.50 and outstanding_balance=124.50.
-7. Deploy the scheduled notification recovery Worker using wrangler.notifications.toml. Set its database_id to the same D1 database as Pages. Its cron runs every five minutes and needs only the DB binding. Keep preview recovery isolated with a separate Worker name and preview database. Verify a scheduled run in the Worker's invocation logs. Allow up to 15 minutes for a new cron trigger to propagate.
-8. Built-in D1 limits protect order creation independently of submission tokens. Review the documented limits below against expected traffic. Additional Cloudflare edge rate limiting can protect request-processing costs during distributed attacks. Keep Razorpay webhooks outside interactive challenges. Restrict Cloudflare and Formspree account access, and set a customer-data retention policy.
-9. Complete a real Razorpay Test Mode payment and check D1, Formspree, and Razorpay agree. Verify cancellation, failed test payment, different Checkout email, webhook retries, and a page reload after payment. Production acceptance depends on this check with your account and configuration.
+## Production configuration
 
-Run authenticated Cloudflare commands on your machine or in a securely connected environment. They create and deploy resources.
+Cloudflare Pages project: `ctrlseq`. Production D1 binding: `DB`, database `ctrlseq-orders`, UUID `e6ddc947-6eca-4170-89cf-8832a3e511e4`. Keep preview deployments isolated with a separate database, Worker and Sandbox app. Production redirects are intentionally fixed to `https://ctrlseq.com/intake`; use a separate reviewed configuration for other domains.
+
+| Variable | Type / value |
+| --- | --- |
+| `PAYPAL_CLIENT_ID` | Encrypted Pages Production secret, from the dedicated CTRLSEQ **Sandbox** app. Already configured by the merchant. |
+| `PAYPAL_CLIENT_SECRET` | Encrypted Pages Production secret, from the same Sandbox app. Already configured by the merchant. |
+| `PAYPAL_MERCHANT_ID` | Non-secret Wrangler variable, already set to `FESCZ97LPB4QE`, the Sandbox Business account attached to that app. |
+| `PAYPAL_WEBHOOK_ID` | Encrypted Pages Production secret containing the webhook **ID** created in that same Sandbox app. This is not a signing secret. |
+
+Do not use `VITE_*` variables for credentials. Keep the existing Razorpay secrets and historical records; the active checkout does not read or use those credentials. No PayPal credential is needed by the scheduled notification Worker, which has only the same `DB` binding.
+
+### Remaining configuration sequence
+
+1. Apply **only** `0003_paypal_checkout.sql` to Production D1 using the procedure below. The merchant has already applied `0001_orders.sql` and `0002_abuse_and_notification_recovery.sql`; do not rerun them. Never point preview migrations at Production.
+2. Deploy the verified main branch to Pages. The endpoint may be deployed before the webhook is registered. Missing migration or missing PayPal configuration fails closed, without creating a payment. Deployment does not apply remote D1 migrations automatically.
+3. In [PayPal Developer Dashboard](https://developer.paypal.com/dashboard/applications/sandbox), choose **Sandbox**, open the dedicated CTRLSEQ merchant app, then its Webhooks section. Add the exact HTTPS URL:
+
+   `https://ctrlseq.com/api/payments/paypal/webhook`
+
+   Select these two active events, exactly:
+
+   - `CHECKOUT.ORDER.APPROVED`
+   - `PAYMENT.CAPTURE.COMPLETED`
+
+   The first event lets the server capture even if the buyer never returns. The second recovers capture confirmation. Simulator payloads are not evidence of a payment and cannot mark an order paid without canonical API verification. Exempt this webhook route from browser challenges; unsigned requests must still be rejected. PayPal registers the URL through its dashboard/API; there is no GET challenge implemented or required by this integration. Registering after deployment makes delivery testing possible immediately.
+4. Copy the created Sandbox webhook's ID into the encrypted Pages Production secret `PAYPAL_WEBHOOK_ID`. Keep both API secrets associated with the same Sandbox app. Redeploy Pages to make secret updates effective. The configuration guard requires all four variables before accepting new orders.
+5. Deploy or update the existing recovery Worker from this repository with the command below. Confirm its Cron Trigger is `*/5 * * * *` (every five minutes, UTC) and its `DB` binding points to the exact same database. It has no public HTTP endpoint. Allow up to 15 minutes for a new Cron Trigger to propagate; inspect a scheduled invocation in Cloudflare Workers logs.
+6. Formspree: open form `mljbqbjn`, configure its email notification recipients, and verify intake and paid submissions arrive. They share `ctrlseq_order_id`; paid submissions include `notification_id=paid:<CS-ID>`, `payment_provider=paypal`, both provider IDs, USD 124.50 paid and USD 124.50 outstanding. These are the supported merchant email notifications. PayPal Sandbox account notifications can be inspected in Developer Dashboard under Testing Tools / Sandbox Notifications; Sandbox messages are not dependable real-inbox delivery.
+7. Use a **separate Sandbox Personal buyer account**, not the merchant account, to complete one payment at `https://ctrlseq.com/intake`. Check the Sandbox transaction, D1 and Formspree against the same CS order ID. Test cancellation, a failed/declined payment, differing buyer/intake emails, refresh and a disconnected return. Inspect webhook delivery history and resend a completed event to confirm no second charge or paid notification. This account-level acceptance test requires the merchant's Sandbox setup and has not been replaced by the mocked automated tests.
+
+The old Razorpay routes `/api/payments/webhook` and `/api/payments/verify` return HTTP 410. Disable the old Razorpay webhook delivery in its Test Mode dashboard after transition to avoid pointless retries. Do not delete its credentials or history. Pending Razorpay orders require merchant reconciliation before any new PayPal order is attempted; they are deliberately not converted automatically.
+
+## Apply the new migration safely
+
+On an authenticated machine, the preferred procedure is:
+
+```sh
+npx wrangler@4.170.0 d1 migrations list ctrlseq-orders --remote
+npx wrangler@4.170.0 d1 migrations apply ctrlseq-orders --remote
+```
+
+Confirm the list shows only `0003_paypal_checkout.sql` pending. Wrangler executes and records pending migrations itself. Do **not** also execute the SQL below if Wrangler already applied it.
+
+For the Cloudflare dashboard: Storage & databases → D1 → `ctrlseq-orders` → Console. Inspect tracking first:
+
+```sql
+SELECT name, applied_at FROM d1_migrations ORDER BY id;
+PRAGMA table_info(orders);
+SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'orders_paypal_%';
+```
+
+Proceed only when `0001_orders.sql` and `0002_abuse_and_notification_recovery.sql` are tracked, `0003_paypal_checkout.sql` is absent, and **none** of the PayPal columns/indexes below exist. Execute the following statements once, in order. The migration adds columns and indexes; it does not delete or overwrite orders. Existing records default to `payment_provider=razorpay`; new checkout inserts explicitly use `paypal` and `sandbox`.
+
+```sql
+-- Preserve every existing Razorpay record. Only new orders select PayPal.
+ALTER TABLE orders ADD COLUMN payment_provider TEXT NOT NULL DEFAULT 'razorpay' CHECK (payment_provider IN ('razorpay', 'paypal'));
+ALTER TABLE orders ADD COLUMN paypal_environment TEXT CHECK (paypal_environment IS NULL OR paypal_environment = 'sandbox');
+ALTER TABLE orders ADD COLUMN paypal_order_id TEXT;
+ALTER TABLE orders ADD COLUMN paypal_capture_id TEXT;
+ALTER TABLE orders ADD COLUMN paypal_payer_id TEXT;
+ALTER TABLE orders ADD COLUMN paypal_merchant_id TEXT;
+ALTER TABLE orders ADD COLUMN paypal_approval_url TEXT;
+ALTER TABLE orders ADD COLUMN paypal_create_attempted_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE orders ADD COLUMN paypal_create_lease_until INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE orders ADD COLUMN paypal_create_lease_token TEXT;
+ALTER TABLE orders ADD COLUMN paypal_capture_attempted_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE orders ADD COLUMN paypal_capture_lease_until INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE orders ADD COLUMN paypal_capture_lease_token TEXT;
+CREATE UNIQUE INDEX orders_paypal_order ON orders(paypal_order_id);
+CREATE UNIQUE INDEX orders_paypal_capture ON orders(paypal_capture_id);
+
+```
+
+After every statement has succeeded, verify the 13 new columns and two indexes using the inspection queries above, then record the migration **once**:
+
+```sql
+INSERT INTO d1_migrations (name)
+SELECT '0003_paypal_checkout.sql'
+WHERE NOT EXISTS (
+  SELECT 1 FROM d1_migrations WHERE name = '0003_paypal_checkout.sql'
+);
+SELECT name, applied_at FROM d1_migrations ORDER BY id;
+```
+
+This keeps later Wrangler deployments from reapplying the SQL. If all columns/indexes already exist but tracking is missing, first compare their definitions to the migration, then insert only the tracking row. If a dashboard execution fails partway through, inspect `PRAGMA table_info(orders)` and `sqlite_master`, execute only the missing statements in order, and record completion only after the full schema matches. Do not blindly rerun `ALTER TABLE`, reset migration tracking, drop tables or delete historical rows. Keep the first two migration files and their tracking entries unchanged.
+
+## Deploy and local verification
+
+Run these on a machine securely authenticated to Cloudflare; never paste API tokens or secrets into chat or commit them:
 
 ```sh
 npm ci
-npx wrangler@4.170.0 d1 create ctrlseq-orders
-# Set the returned database_id in wrangler.toml before continuing.
-npx wrangler@4.170.0 d1 migrations apply ctrlseq-orders --remote
+node --test tests/payments.test.mjs
 npm run build
+# Pages normally deploys through the existing Git integration on main.
+# Alternative, from repository root (includes functions/):
 npx wrangler@4.170.0 pages deploy dist --project-name ctrlseq
-# Set the same database_id in wrangler.notifications.toml before deploying recovery.
+# Shared D1 notification recovery, not a second payment service:
 npx wrangler@4.170.0 deploy --config wrangler.notifications.toml
 ```
 
-For local development, put test credentials in the ignored .dev.vars file using the same three variable names. Keep values out of commits and terminal logs. Local D1 uses separate storage.
+For local testing, put Sandbox values in ignored `.dev.vars` with the same variable names. Never copy Production customer records locally. Vite alone serves the frontend; Functions require Pages/Wrangler.
 
 ```sh
 npx wrangler@4.170.0 d1 migrations apply ctrlseq-orders --local
 npm run build
 npx wrangler@4.170.0 pages dev dist --port 8788
+# Separate terminal, mocked hosted Checkout and payment APIs:
+node tests/intake-browser.mjs http://127.0.0.1:8788
+# Separate terminal, local scheduled handler:
+npx wrangler@4.170.0 dev --config wrangler.notifications.toml --test-scheduled --port 8790
+# Trigger local recovery, not a production payment:
+curl 'http://127.0.0.1:8790/__scheduled'
 ```
 
-Vite alone serves the frontend. Pages Functions require Wrangler or an actual Pages deployment.
+## Merchant lookup
 
-## Merchant lookup and notifications
+| Location | Match / check |
+| --- | --- |
+| PayPal Developer Dashboard → Sandbox → merchant account / Sandbox transaction activity | Open the PayPal order/capture IDs saved in D1. Invoice ID is the CS order ID; purchase-unit `reference_id` and `custom_id` also hold it. Confirm USD 124.50 and completed capture, recipient merchant `FESCZ97LPB4QE`. |
+| Cloudflare → D1 → `ctrlseq-orders` → Console | Authoritative local status, provider, CS order ID, provider IDs, both emails, amount, currency, outstanding balance, timestamps and notification delivery. |
+| Formspree → form `mljbqbjn` → Submissions | Match `ctrlseq_order_id`, then `payment_status=paid`, `amount_paid=124.50`, `outstanding_balance=124.50`, and PayPal order/capture IDs. A pending intake is not proof of payment. |
+| Cloudflare → Workers → `ctrlseq-notification-recovery` → Observability / Cron Triggers | Confirm scheduled execution, examine bounded recovery counts/errors, and check durable notification status in D1. No customer details or credentials are logged by the Worker. |
 
-| Location | How to find a client | What to check |
-| --- | --- | --- |
-| Cloudflare dashboard, Storage and databases, D1, ctrlseq-orders, Console | Query orders by its CS- order ID | Authoritative local payment status, captured payment ID, amount, currency, emails, balance, timestamps and notification delivery |
-| Razorpay Dashboard in Test Mode, Orders | Open the Razorpay order ID recorded in D1, or locate its receipt | Receipt and notes.ctrlseq_order_id equal the CS- ID. Order amount is USD 124.50. Open its payment and verify Captured and the payment ID |
-| Formspree dashboard, form mljbqbjn, Submissions | Locate ctrlseq_order_id | Intake submission shows pending. The separate capture notification shows paid, provider IDs, USD 124.50 paid and USD 124.50 remaining |
-
-Formspree paid notifications are triggered by verified captures through signed webhooks and customer verification/recovery. A scheduled Worker retries durable pending notifications independently of returning customers or remaining webhook retries. They use Formspree's configured email notifications and need no additional email service. Razorpay's native payment emails can also be enabled through the account's notification settings when available. Availability and delivery in Test Mode depend on the merchant account. Verify delivery in the dashboard and use the webhook-backed Formspree notification for the CTRLSEQ order ID.
-
-This D1 query lists captured deposits for merchant use in the authenticated console.
+Use the authenticated D1 Console, never a public record endpoint:
 
 ```sql
-SELECT id, razorpay_order_id, razorpay_payment_id, intake_email, payment_email,
-       status, amount / 100.0 AS deposit_usd, currency,
+SELECT id, payment_provider, paypal_environment, paypal_order_id, paypal_capture_id,
+       paypal_merchant_id, paypal_payer_id, razorpay_order_id, razorpay_payment_id,
+       intake_email, payment_email, status, amount / 100.0 AS deposit_usd, currency,
        outstanding_balance / 100.0 AS balance_usd,
        datetime(created_at / 1000, 'unixepoch') AS created_utc,
        datetime(paid_at / 1000, 'unixepoch') AS capture_verified_utc,
        formspree_status, formspree_paid_status,
-       datetime(formspree_paid_attempted_at / 1000, 'unixepoch') AS last_notification_attempt_utc
-FROM orders WHERE status = 'paid' ORDER BY paid_at DESC;
+       datetime(formspree_paid_attempted_at / 1000, 'unixepoch') AS notification_attempt_utc
+FROM orders ORDER BY created_at DESC LIMIT 100;
 ```
 
-Amounts in D1 are integer minor units. Before capture, outstanding_balance is 24900. After deposit capture it is 12450. paid_at records when this server first verified capture, in Unix milliseconds. The remaining balance is tracked for collection after delivery. Refunds, disputes and final-balance collection require merchant handling in Razorpay and accounting.
+Amounts in D1 are integer minor units. Before capture `outstanding_balance=24900`; after the deposit `12450`. `paid_at` is the first server verification timestamp, Unix milliseconds. Refunds, disputes and final-balance collection remain manual merchant/accounting tasks; the integration does not collect the second installment or automatically adjust balances for refunds. Keep a customer-data retention policy and restrict dashboard/database access.
 
-## Recovery and security
+## Security, retries and recovery
 
-Order creation uses atomic D1 fixed-window counters before any intake insert, Formspree delivery or Razorpay creation. The defaults are 30 create requests per minute per network, five new submissions per hour per network, three new submissions per hour per normalized intake email, and 100 new submissions per hour globally. Email limits are abuse controls only. Payment ownership continues to use order IDs.
+Ownership never depends on matching emails. The browser uses a random 256-bit capability in local storage and POST bodies; only its SHA-256 hash is stored in D1. The server creates the PayPal order with stored amount/currency, CS invoice/custom/reference IDs and expected Sandbox payee. It validates the canonical order and a separately fetched capture: stored PayPal order ID, exactly one purchase unit/capture, merchant, USD 124.50, `intent=CAPTURE`, order/capture `COMPLETED`, `final_capture=true`, and the capture's related order ID. Pending, failed, partial, refunded or mismatched payments do not mark a fresh order paid. Client callbacks and webhook payloads alone cannot authorize payment. Card details stay on PayPal.
 
-The network identity comes exclusively from Cloudflare's overwritten CF-Connecting-IP header. IPv6 addresses share a /64 bucket, including Cloudflare Pseudo IPv4 overwrite mode using its preserved CF-Connecting-IPv6 header. IPv4-mapped IPv6 shares the corresponding IPv4 bucket. X-Forwarded-For and X-Real-IP are ignored. A missing or malformed edge header on a public hostname fails closed. Local loopback development uses a loopback identity. IP and email keys are hashed with the server secret as a pepper. Old counters are removed by the scheduled recovery pass after 24 hours.
+Webhook processing reads a bounded original UTF-8 body and forwards its parsed event plus PayPal's transmission headers, certificate URL and configured webhook ID to the **authenticated Sandbox** `/v1/notifications/verify-webhook-signature` API. Only `verification_status=SUCCESS` is accepted. Missing headers, malformed/non-Sandbox certificate URLs and failed verification are rejected. The server never downloads arbitrary certificate URLs. Replays are safe: unique order/capture indexes, conditional paid updates and preserved first timestamps prevent duplicate accounting; all notifications share the same fenced claim.
 
-Rotating tokens cannot reset these limits. Existing submissions reuse their order without consuming new-submission quotas, while the create-request limit still applies. Status and verification can complete after new-order quotas are exhausted. HTTP 429 responses include Retry-After. Fixed windows allow bursts across boundaries. Shared networks can reach the per-network quota, and a distributed attacker can exhaust the global quota. Tune the defaults before higher-volume use and monitor denials. D1 unavailability blocks new creation. Edge protections remain useful against traffic and D1 request costs.
+Create and capture each have their own stable `PayPal-Request-Id` derived from the CS ID, two-minute D1 leases and first-attempt timestamps. Concurrent requests reuse the same provider order and capture key. After a lost create reply, retries repeat the same payload/key; a signed webhook can recover an existing ambiguous association from canonical ownership metadata. A lost capture reply triggers canonical API reads before confirmation. A pending capture is not recaptured. The code stops new ambiguous create/capture POSTs after **five hours**, safely inside PayPal's documented default six-hour idempotency retention. Completed captures can still be reconciled after that cutoff. Never reset attempt timestamps, generate replacement keys or change a stuck order to a fresh provider while its outcome is uncertain. Investigate the CS invoice ID in PayPal before making a merchant correction.
 
-A browser-generated 256-bit capability identifies a submission. Only its SHA-256 hash is stored in D1. The capability stays in browser storage and POST bodies. Status responses contain order/payment summary data only. There is no customer-record listing or email-based lookup endpoint. Browser storage retains the answers and capability across reloads. Treat that device and its browser profile as private. Clearing browser storage or using a different device loses automatic recovery. Contact the merchant with the existing order ID before attempting a new order.
+Intake answers remain saved and read-only after submission. Cancellation, approval return, refresh, focus and reconnection all reuse the stored order. A persisted page restored with Browser Back releases the outgoing checkout busy state so the same order can be retried. The browser removes PayPal return query parameters and never treats them as payment proof. Clearing local storage, changing devices or losing the capability removes automatic customer recovery; contact CTRLSEQ with the CS order ID before starting a replacement. Old pending Razorpay sessions stay blocked for merchant review. Historical paid Razorpay rows and their notification recovery remain intact.
 
-Answers become read-only once submitted so retries use the same intake and payment order. Rejected field validation allows correction. Failed or cancelled Checkout can be retried against the same Razorpay order. The browser also checks status on reload, focus and reconnection. A short polling window handles delayed capture. Confirmation requires server-verified captured status. Emails can differ because ownership uses the stored Razorpay order ID, receipt and notes.
+Atomic D1 fixed-window abuse limits are unchanged: 30 create requests/minute/network, five new orders/hour/network, three new orders/hour/normalized intake email and 100 new orders/hour globally. Token rotation and spoofed forwarding headers cannot bypass them. Network identity uses only Cloudflare-overwritten `CF-Connecting-IP`, with IPv6 /64 aggregation, IPv4-mapped normalization and preserved `CF-Connecting-IPv6` for Pseudo IPv4. Missing/malformed public edge identity fails closed. Keys are peppered hashes; changing the provider secret resets network/email hash buckets once, but the global quota remains. Existing-order retries do not consume new-order quotas; status/capture can finish when creation quotas are exhausted. Fixed windows permit boundary bursts; shared networks and distributed attacks can exhaust quotas. Optional Cloudflare edge rate limits can reduce request costs without changing payment authorization. Never challenge webhook delivery.
 
-Razorpay order creation is protected by an atomic D1 claim. If its response is lost, retries search Razorpay by the exact receipt and attach the matching order after validating amount, currency and notes. Capture webhooks can also recover this association. If no unique match exists, the row stays in creating and Checkout stays blocked.
+Formspree receives the intake with CS ID before PayPal creation. Intake delivery failure retains D1 answers and blocks checkout until retry succeeds. Verified payment does not depend on email delivery: Pages `waitUntil` and webhooks attempt paid delivery; webhook delivery failures return non-success so PayPal can retry. A durable scheduled Worker processes ten pending paid notifications per run, oldest attempt first, reclaims expired leases and retries failures without a cutoff. Atomic two-minute claims and unique tokens stop concurrent or stale processors from acknowledging another claim. Sent notifications are skipped. This works after webhook retries expire and without a returning customer, provided the recovery Worker is actually deployed and its Cron Trigger is active.
 
-For a stuck creating row, look up its CS- ID in D1 and inspect Razorpay orders by receipt. Reconcile a unique matching USD 124.50 order and its notes before attaching the provider ID and changing status to ready. If the provider confirms no order was created, a merchant may reset status to pending. Do this only after excluding a late or successful create. Never create a replacement while the provider outcome is uncertain.
+Each paid submission has stable `notification_id=paid:<CS-ID>`. D1 tracks one completed delivery. Formspree's submission endpoint has no supported idempotency guarantee: a send accepted just before a lost response or D1 acknowledgment can produce a duplicate external message on retry. Deduplicate fulfillment by CS ID / notification ID and confirm payment in D1/PayPal. Exactly-once external email delivery cannot be guaranteed by this architecture. Recovery logs include only batch counts; monitor failed runs and old pending notifications.
 
-Both capture events and repeated webhook delivery apply one conditional update. The stored payment ID is unique and the first paid timestamp is preserved. Payment API responses are fetched again to verify amount, USD currency, receipt, order ID, notes, paid order status and captured payment status. Checkout signatures use the stored order ID. Webhook HMAC verification covers the raw UTF-8 request body.
+## Automated verification and limits
 
-Payment confirmation is independent of email delivery. Verification and customer status/create recovery attempt pending paid notifications through Pages waitUntil. A failed paid Formspree notification on a webhook returns a non-success response so Razorpay can retry. The durable D1 row remains pending after failure, including when webhook retries expire.
+Requires Node 24, project dependencies and Chromium. The backend suite applies all three real migrations to SQLite and mocks only external HTTP services. It covers amount/currency/merchant/ownership validation, capability/origin enforcement, signature verification failure, pending/failed captures, duplicate and reordered events, request-id replay, idempotency expiry, historical migration preservation, concurrent leases, rate-limit bypass attempts and notification recovery/fencing. Browser tests mock hosted Sandbox approval and API responses, cover 320/390/768/1440px, and exercise cancellation, failure, saved answers, pending capture, return and reconnect. Isolated Chromium profiles use `--no-sandbox` only for this trusted Cloud test container; no TLS trust changes or certificate bypasses are used.
 
-The scheduled Worker processes up to 10 pending paid rows per run, oldest notification attempt first. Failures stay pending for later runs, without a retry-count cutoff. A failed row does not block the rest of a batch. The batch stays within Cloudflare's Free-plan D1 query and subrequest budgets. Each send uses a two-minute lease and a unique lease token. Concurrent callbacks, webhooks and scheduled runs share the same atomic claim. Sent notifications are skipped. Expired leases are reclaimed after crashes, and stale senders cannot acknowledge or release a newer claim.
-
-Every paid payload includes the stable notification_id paid:<CTRLSEQ order ID>. D1 records one completed notification per order. Formspree provides no supported idempotency guarantee for this submission endpoint. If it accepts a send and the response or D1 acknowledgement is lost, a recovery send can produce a duplicate external message. Deduplicate merchant fulfillment by notification_id or the CS- order ID and confirm payment in D1/Razorpay. Exactly-once external delivery requires a receiver that honors idempotency keys.
-
-Monitor pending notifications and the recovery Worker's invocation/error logs. If the Worker is temporarily unavailable, customer requests and webhook replays still attempt delivery. Once restored, the Worker drains the remaining pending rows. Both migrations must be applied to the shared database before deploying the updated Pages functions and Worker.
-
-For local scheduled-handler validation, start a separate Wrangler process and trigger its local test endpoint. These commands use the same default local D1 persistence as Pages.
-
-```sh
-npx wrangler@4.170.0 dev --config wrangler.notifications.toml --test-scheduled --port 8790
-curl 'http://127.0.0.1:8790/__scheduled'
-```
-
-Monitor webhook failures and old pending/creating rows. Formspree failures leave the intake safely in D1 and block the first Checkout until delivery succeeds. Client-supplied prices and emails never authorize a payment. Card data stays within Razorpay Checkout.
-
-## Verification
-
-Requires Node 24 for the built-in SQLite test adapter, the installed project dependencies, and Chromium for browser checks.
-
-```sh
-node --test tests/payments.test.mjs
-npm run build
-# Start Wrangler Pages locally in a separate terminal, then run:
-node tests/intake-browser.mjs http://127.0.0.1:8788
-```
-
-The backend suite uses both SQL migrations and real SQLite with mocked Razorpay and Formspree HTTP responses. Regression coverage includes rotating tokens, forwarding-header spoofing, IPv6 rotation, distributed/global limits, concurrent quota enforcement, quota expiry, preservation of existing-order retries, webhook exhaustion, callback recovery, concurrent notification claims, expired leases, stale acknowledgements, stable notification IDs, and bounded recovery batches. The browser suite uses mocked Checkout and payment endpoints against the production site served by Wrangler. It exercises desktop and mobile layout, toggles, cancellation, failure, restored answers, pending capture, reconnect recovery and verified success. The browser runner uses isolated temporary profiles and disables Chromium's sandbox for compatibility with this Cloud container. Run it only against a trusted local build.
-
-The build retains Vite's existing large-bundle warning. Wrangler also warns about the repository's existing catch-all _redirects rewrite. Local direct /intake requests pass through Pages' SPA fallback. Confirm direct navigation on the deployed Pages project.
+Automated mocks do not prove the merchant account's API permissions, the real webhook registration, USD availability or actual buyer funding. Complete the account-level Sandbox transaction in the checklist. A missing migration/configuration intentionally leaves production checkout unavailable. The existing Vite large-chunk warning and Pages catch-all rewrite warning are unchanged by this payment work.
 
 ## Official references
 
-Implementation was checked against Razorpay's official Node SDK documentation and signature source, and Cloudflare's official documentation source.
+Implementation uses PayPal's official APIs and OpenAPI specifications, without an SDK dependency:
 
-- [Razorpay Orders API documentation source](https://github.com/razorpay/razorpay-node/blob/master/documents/order.md)
-- [Razorpay Payments API documentation source](https://github.com/razorpay/razorpay-node/blob/master/documents/payment.md)
-- [Razorpay signature verification source](https://github.com/razorpay/razorpay-node/blob/master/lib/utils/razorpay-utils.js)
-- [Razorpay Standard Checkout integration](https://razorpay.com/docs/payments/payment-gateway/web-integration/standard/integration-steps/)
-- [Razorpay webhook validation](https://razorpay.com/docs/webhooks/validate-test/)
+- [PayPal Orders v2 API](https://developer.paypal.com/docs/api/orders/v2/)
+- [Official Orders v2 specification](https://github.com/paypal/paypal-rest-api-specifications/blob/main/openapi/checkout_orders_v2.json)
+- [Official Payments v2 specification](https://github.com/paypal/paypal-rest-api-specifications/blob/main/openapi/payments_payment_v2.json)
+- [Official webhook signature verification specification](https://github.com/paypal/paypal-rest-api-specifications/blob/main/openapi/notifications_webhooks_v1.json)
+- [PayPal REST authentication](https://developer.paypal.com/api/rest/authentication/)
+- [PayPal API idempotency](https://developer.paypal.com/api/rest/reference/idempotency/)
 - [Cloudflare Pages bindings](https://developers.cloudflare.com/pages/functions/bindings/)
+- [Cloudflare D1 migrations](https://developers.cloudflare.com/d1/reference/migrations/)
 - [Cloudflare D1 prepared statements](https://developers.cloudflare.com/d1/worker-api/prepared-statements/)
 - [Cloudflare Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/)
 - [Cloudflare D1 limits](https://developers.cloudflare.com/d1/platform/limits/)
 
-Direct documentation host access was blocked by this Cloud instance's enforced network policy during implementation. The official GitHub documentation sources were accessible. Merchant-account USD eligibility and current dashboard settings require validation with the configured test account.
+The PayPal developer documentation host was blocked by this Cloud instance's network policy; the official PayPal specifications on GitHub were accessible and consulted directly.

@@ -1,6 +1,6 @@
 
 import { useEffect, useRef, useState } from "react";
-import { pay, paymentRequest, readSession, saveSession } from "./payments";
+import { completePayPalReturn, pay, paymentRequest, paypalReturn, readSession, saveSession } from "./payments";
 import type { FormEvent } from "react";
 import heroSource from "./components/Hero.tsx?raw";
 import Navbar from "./components/Navbar";
@@ -35,10 +35,38 @@ export default function Intake() {
           }
         }).catch(() => {});
       };
-      reconcile();
+      const returned = paypalReturn();
+      if (returned?.action === "return") {
+        busy.current = true;
+        setStatus("sending");
+        completePayPalReturn(session, returned.token).then(result => {
+          setStatus("success");
+          setMessage("Payment received. Order " + result.orderId + ". Remaining balance $124.50 after delivery.");
+        }).catch(error => {
+          setStatus("error");
+          setMessage(error instanceof Error ? error.message : "Payment could not be confirmed. Please retry.");
+        }).finally(() => { busy.current = false; });
+      } else {
+        if (returned?.action === "cancel") {
+          setStatus("error");
+          setMessage("Checkout closed. Your answers are saved. Please retry when ready.");
+        }
+        reconcile();
+      }
+      const restoreCheckout = (event: PageTransitionEvent) => {
+        // Browser Back can restore the page, including the busy redirect state.
+        if (event.persisted && busy.current) {
+          busy.current = false;
+          setStatus("idle");
+          setMessage("");
+          reconcile();
+        }
+      };
+      window.addEventListener("pageshow", restoreCheckout);
       window.addEventListener("online", reconcile);
       window.addEventListener("focus", reconcile);
       return () => {
+        window.removeEventListener("pageshow", restoreCheckout);
         window.removeEventListener("online", reconcile);
         window.removeEventListener("focus", reconcile);
       };

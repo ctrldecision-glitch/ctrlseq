@@ -6,9 +6,10 @@ interface Statement {
 }
 export interface Env {
   DB: { prepare(sql: string): Statement };
-  RAZORPAY_KEY_ID: string;
-  RAZORPAY_KEY_SECRET: string;
-  RAZORPAY_WEBHOOK_SECRET: string;
+  PAYPAL_CLIENT_ID: string;
+  PAYPAL_CLIENT_SECRET: string;
+  PAYPAL_MERCHANT_ID: string;
+  PAYPAL_WEBHOOK_ID: string;
 }
 interface Context { request: Request; env: Env; waitUntil?(work: Promise<unknown>): void }
 interface Order {
@@ -17,28 +18,19 @@ interface Order {
   intake_email: string;
   razorpay_order_id: string | null;
   razorpay_payment_id: string | null;
+  payment_provider: 'razorpay' | 'paypal';
+  paypal_environment: string | null;
+  paypal_order_id: string | null;
+  paypal_capture_id: string | null;
+  paypal_merchant_id: string | null;
+  paypal_approval_url: string | null;
+  paypal_create_attempted_at: number;
+  paypal_capture_attempted_at: number;
   status: string;
   formspree_status: string;
   formspree_paid_status: string;
 }
-interface Payment {
-  id: string;
-  order_id: string;
-  amount: number;
-  currency: string;
-  status: string;
-  captured: boolean;
-  email?: string;
-}
-interface ProviderOrder {
-  id: string;
-  receipt: string;
-  amount: number;
-  currency: string;
-  status: string;
-  amount_paid: number;
-  notes: { ctrlseq_order_id?: string };
-}
+type PayPalAPI = (path: string, init?: RequestInit, requestId?: string) => Promise<any>;
 class HttpError extends Error {
   constructor(public status: number, message: string, public retryAfter?: number) { super(message); }
 }
@@ -57,13 +49,6 @@ function json(data: unknown, status = 200, headers: Record<string, string> = {})
 async function hash(value: string) {
   return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(value))),
     byte => byte.toString(16).padStart(2, '0')).join('');
-}
-export async function validSignature(secret: string, data: string, signature: string) {
-  if (!/^[a-f0-9]{64}$/i.test(signature)) return false;
-  const key = await crypto.subtle.importKey('raw', encoder.encode(secret),
-    { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
-  const bytes = new Uint8Array(signature.match(/../g)!.map(byte => parseInt(byte, 16)));
-  return crypto.subtle.verify('HMAC', key, bytes, encoder.encode(data));
 }
 async function bodyText(request: Request, limit: number) {
   if (Number(request.headers.get('content-length')) > limit) throw new HttpError(413, 'Request too large.');
@@ -101,48 +86,126 @@ function validateIntake(input: Record<string, unknown>) {
   } catch { throw new HttpError(400, 'Enter a valid page URL.'); }
   return answers;
 }
-async function provider(env: Env, path: string, init: RequestInit = {}) {
-  const response = await fetch('https://api.razorpay.com/v1/' + path, {
-    ...init, headers: {
-      Authorization: 'Basic ' + btoa(env.RAZORPAY_KEY_ID + ':' + env.RAZORPAY_KEY_SECRET),
-      'Content-Type': 'application/json',
-    }, signal: AbortSignal.timeout(15000),
-  });
-  if (!response.ok) throw new HttpError(502, 'Payment service is unavailable. Please retry.');
-  return response.json() as Promise<any>;
+// No live host, configurable endpoint, SDK, or client-side credentials.
+const paypalBase = 'https://api-m.sandbox.paypal.com';
+const providerId = /^[A-Z0-9]{10,32}$/;
+const retryHorizon = 5 * 60 * 60 * 1000; // PayPal retains request IDs for six hours.
+function paypal(env: Env): PayPalAPI {
+  let token: Promise<string> | undefined;
+  return async (path, init = {}, requestId) => {
+    token ||= (async () => {
+      const response = await fetch(paypalBase + '/v1/oauth2/token', {
+        method: 'POST', headers: { Authorization: 'Basic ' + btoa(env.PAYPAL_CLIENT_ID + ':' + env.PAYPAL_CLIENT_SECRET),
+          'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'grant_type=client_credentials', signal: AbortSignal.timeout(15000),
+      });
+      if (!response.ok) throw new HttpError(502, 'Sandbox payments are unavailable. Please retry.');
+      const data = await response.json() as { access_token?: string };
+      if (!data.access_token) throw new HttpError(502, 'Sandbox payments are unavailable. Please retry.');
+      return data.access_token;
+    })();
+    const response = await fetch(paypalBase + path, {
+      ...init, headers: { Authorization: 'Bearer ' + await token, 'Content-Type': 'application/json',
+        Prefer: 'return=representation', ...(requestId ? { 'PayPal-Request-Id': requestId } : {}) },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!response.ok) throw new HttpError(502, 'Payment service is unavailable. Your answers are saved. Please retry.');
+    return response.json();
+  };
 }
 async function findOrder(env: Env, accessHash: string) {
   return env.DB.prepare('SELECT * FROM orders WHERE access_hash = ?').bind(accessHash).first<Order>();
 }
-function checkProviderOrder(order: Order, remote: ProviderOrder) {
-  if (remote.id !== order.razorpay_order_id || remote.receipt !== order.id ||
-      remote.notes?.ctrlseq_order_id !== order.id || remote.amount !== amount || remote.currency !== currency) {
+function requirePayPal(order: Order, env: Env) {
+  if (order.payment_provider !== 'paypal' || order.paypal_environment !== 'sandbox' ||
+      order.paypal_merchant_id !== env.PAYPAL_MERCHANT_ID) {
+    throw new HttpError(409, 'This order requires merchant review. Please contact CTRLSEQ before making another payment.');
+  }
+}
+function exactAmount(value: any) {
+  return value?.currency_code === currency && value?.value === '124.50';
+}
+function checkProviderOrder(order: Order, remote: any, env: Env) {
+  requirePayPal(order, env);
+  const unit = remote.purchase_units?.[0];
+  if (!providerId.test(remote.id || '') || remote.id !== order.paypal_order_id || remote.intent !== 'CAPTURE' ||
+      remote.purchase_units?.length !== 1 || unit.reference_id !== order.id || unit.custom_id !== order.id ||
+      unit.invoice_id !== order.id || !exactAmount(unit.amount) || unit.payee?.merchant_id !== order.paypal_merchant_id) {
     throw new HttpError(409, 'Payment order could not be verified.');
   }
 }
-async function markCaptured(env: Env, order: Order, payment: Payment, remote: ProviderOrder) {
-  checkProviderOrder(order, remote);
-  if (!/^pay_[A-Za-z0-9]+$/.test(payment.id) || payment.order_id !== order.razorpay_order_id ||
-      payment.amount !== amount || payment.currency !== currency ||
-      payment.status !== 'captured' || payment.captured !== true || remote.status !== 'paid' || remote.amount_paid !== amount) {
+function approvalURL(remote: any) {
+  const link = remote.links?.find((item: any) => ['payer-action', 'approve'].includes(item.rel) && item.method === 'GET');
+  try {
+    const url = new URL(link?.href);
+    if (url.protocol === 'https:' && url.hostname === 'www.sandbox.paypal.com' && !url.port &&
+        !url.username && !url.password && ['/checkoutnow', '/webapps/hermes'].includes(url.pathname) &&
+        url.searchParams.get('token') === remote.id) return url.href;
+  } catch { /* Untrusted or missing HATEOAS destination. */ }
+  throw new HttpError(409, 'Checkout requires merchant review.');
+}
+async function markCaptured(env: Env, order: Order, remote: any, api: PayPalAPI) {
+  checkProviderOrder(order, remote, env);
+  const captures = remote.purchase_units[0].payments?.captures;
+  if (remote.status !== 'COMPLETED' || captures?.length !== 1 || !providerId.test(captures[0].id || '')) {
     throw new HttpError(409, 'Payment capture is not confirmed. Please retry shortly.');
   }
-  await env.DB.prepare(`UPDATE orders SET status = 'paid', razorpay_payment_id = ?, payment_email = ?,
-    outstanding_balance = 12450, paid_at = COALESCE(paid_at, ?)
-    WHERE id = ? AND (razorpay_payment_id IS NULL OR razorpay_payment_id = ?)`)
-    .bind(payment.id, payment.email || null, Date.now(), order.id, payment.id).run();
+  const embedded = captures[0];
+  const capture = await api('/v2/payments/captures/' + encodeURIComponent(embedded.id));
+  if (capture.id !== embedded.id || capture.status !== 'COMPLETED' || embedded.status !== 'COMPLETED' ||
+      !exactAmount(capture.amount) || !exactAmount(embedded.amount) || capture.final_capture !== true ||
+      embedded.final_capture !== true || capture.payee?.merchant_id !== order.paypal_merchant_id ||
+      capture.supplementary_data?.related_ids?.order_id !== order.paypal_order_id ||
+      (capture.invoice_id && capture.invoice_id !== order.id) || (capture.custom_id && capture.custom_id !== order.id)) {
+    throw new HttpError(409, 'Payment capture could not be verified. Please contact CTRLSEQ.');
+  }
+  const payer = remote.payment_source?.paypal;
+  await env.DB.prepare(`UPDATE orders SET status = 'paid', paypal_capture_id = ?, payment_email = ?,
+    paypal_payer_id = ?, outstanding_balance = 12450, paid_at = COALESCE(paid_at, ?)
+    WHERE id = ? AND payment_provider = 'paypal' AND paypal_order_id = ?
+    AND (paypal_capture_id IS NULL OR paypal_capture_id = ?)`)
+    .bind(capture.id, payer?.email_address || remote.payer?.email_address || null,
+      payer?.account_id || remote.payer?.payer_id || null, Date.now(), order.id, order.paypal_order_id, capture.id).run();
   const saved = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(order.id).first<Order>();
-  if (saved?.razorpay_payment_id !== payment.id) throw new HttpError(409, 'Payment requires merchant review.');
+  if (saved?.paypal_capture_id !== capture.id) throw new HttpError(409, 'Payment requires merchant review.');
 }
-async function reconcile(env: Env, order: Order) {
-  if (!order.razorpay_order_id || order.status === 'paid') return order.status === 'paid';
-  const remote: ProviderOrder = await provider(env, 'orders/' + encodeURIComponent(order.razorpay_order_id));
-  checkProviderOrder(order, remote);
-  if (remote.status !== 'paid') return false;
-  const payments = await provider(env, 'orders/' + encodeURIComponent(order.razorpay_order_id) + '/payments');
-  const captured = payments.items?.filter((payment: Payment) => payment.status === 'captured');
-  if (captured?.length !== 1) throw new HttpError(409, 'Payment requires merchant review.');
-  await markCaptured(env, order, captured[0], remote);
+async function claimProvider(env: Env, order: Order, kind: 'create' | 'capture') {
+  const now = Date.now();
+  const firstAttempt = order[kind === 'create' ? 'paypal_create_attempted_at' : 'paypal_capture_attempted_at'];
+  if (firstAttempt && now - firstAttempt >= retryHorizon) {
+    throw new HttpError(409, 'Payment requires merchant reconciliation. Please contact CTRLSEQ before making another payment.');
+  }
+  const token = crypto.randomUUID();
+  const claimed = await env.DB.prepare(`UPDATE orders SET paypal_${kind}_lease_until = ?, paypal_${kind}_lease_token = ?,
+    paypal_${kind}_attempted_at = CASE WHEN paypal_${kind}_attempted_at = 0 THEN ? ELSE paypal_${kind}_attempted_at END,
+    status = CASE WHEN ? = 'create' THEN 'creating' ELSE status END
+    WHERE id = ? AND status != 'paid' AND paypal_${kind}_lease_until < ?
+    AND (paypal_${kind}_attempted_at = 0 OR paypal_${kind}_attempted_at > ?) RETURNING *`)
+    .bind(now + 120000, token, now, kind, order.id, now, now - retryHorizon).first<Order>();
+  if (!claimed) throw new HttpError(409, 'Your payment is being reconciled. Please retry shortly.');
+  return async () => {
+    await env.DB.prepare(`UPDATE orders SET paypal_${kind}_lease_until = 0, paypal_${kind}_lease_token = NULL
+      WHERE id = ? AND paypal_${kind}_lease_token = ?`).bind(order.id, token).run();
+  };
+}
+async function reconcile(env: Env, order: Order, api: PayPalAPI) {
+  if (order.status === 'paid') return true; // Includes verified historical Razorpay rows.
+  requirePayPal(order, env);
+  if (!order.paypal_order_id) return false;
+  let remote = await api('/v2/checkout/orders/' + encodeURIComponent(order.paypal_order_id));
+  checkProviderOrder(order, remote, env);
+  if (remote.status === 'APPROVED' && !remote.purchase_units[0].payments?.captures?.length) {
+    const release = await claimProvider(env, order, 'capture');
+    try {
+      // The same key and empty payload survive a lost reply. Never replace an uncertain order.
+      try { await api('/v2/checkout/orders/' + encodeURIComponent(order.paypal_order_id) + '/capture',
+        { method: 'POST', body: '{}' }, 'P-' + order.id); }
+      catch { /* Independently read the canonical order after an ambiguous result. */ }
+      remote = await api('/v2/checkout/orders/' + encodeURIComponent(order.paypal_order_id));
+    } finally { await release(); }
+  }
+  if (remote.status !== 'COMPLETED') return false;
+  await markCaptured(env, order, remote, api);
   return true;
 }
 function confirmation(order: Order) {
@@ -174,6 +237,9 @@ async function notifyFormspree(env: Pick<Env, 'DB'>, order: Order, paid = false)
         notification_id: (paid ? 'paid:' : 'intake:') + claimed.id,
         payment_status: paid ? 'paid' : 'pending', amount_due: paid ? '0.00' : '124.50', currency, total: '249.00',
         amount_paid: paid ? '124.50' : '0.00', outstanding_balance: paid ? '124.50' : '249.00',
+        payment_provider: claimed.payment_provider || 'razorpay',
+        paypal_order_id: claimed.paypal_order_id, paypal_capture_id: claimed.paypal_capture_id,
+        paypal_merchant_id: claimed.paypal_merchant_id, paypal_environment: claimed.paypal_environment,
         razorpay_order_id: claimed.razorpay_order_id, razorpay_payment_id: claimed.razorpay_payment_id }),
       signal: AbortSignal.timeout(15000),
     });
@@ -254,81 +320,104 @@ async function consumeLimit(env: Env, key: string, windowMs: number, limit: numb
 }
 async function networkKey(env: Env, request: Request) {
   // Pepper low-entropy IPs and email addresses rather than storing identifiers.
-  return hash(env.RAZORPAY_KEY_SECRET + '|network|' + clientNetwork(request));
+  return hash(env.PAYPAL_CLIENT_SECRET + '|network|' + clientNetwork(request));
 }
 
-async function attachCreatedOrder(env: Env, order: Order, remote: ProviderOrder) {
-  checkProviderOrder({ ...order, razorpay_order_id: remote.id }, remote);
-  if (!/^order_[A-Za-z0-9]+$/.test(remote.id)) throw new HttpError(409, 'Invalid payment order.');
-  await env.DB.prepare("UPDATE orders SET razorpay_order_id = ?, status = 'ready' WHERE id = ? AND status = 'creating' AND razorpay_order_id IS NULL")
-    .bind(remote.id, order.id).run();
+async function attachCreatedOrder(env: Env, order: Order, remote: any) {
+  checkProviderOrder({ ...order, paypal_order_id: remote.id }, remote, env);
+  const approval = ['COMPLETED', 'APPROVED'].includes(remote.status) ? null : approvalURL(remote);
+  await env.DB.prepare(`UPDATE orders SET paypal_order_id = ?, paypal_approval_url = ?, status = 'ready'
+    WHERE id = ? AND payment_provider = 'paypal' AND status != 'paid'
+    AND (paypal_order_id IS NULL OR paypal_order_id = ?)`)
+    .bind(remote.id, approval, order.id, remote.id).run();
+  const saved = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(order.id).first<Order>();
+  if (saved?.paypal_order_id !== remote.id) throw new HttpError(409, 'Payment order requires merchant review.');
 }
-async function create(context: Context, data: Record<string, any>, accessHash: string, network: string) {
+async function create(context: Context, data: Record<string, any>, accessHash: string, network: string, api: PayPalAPI) {
   const { env } = context;
   const answers = validateIntake(data.answers || {});
   const intake = JSON.stringify(answers);
   if (!await findOrder(env, accessHash)) {
     await consumeLimit(env, 'new:network:' + network, 3600000, 5);
-    const emailKey = await hash(env.RAZORPAY_KEY_SECRET + '|email|' + answers.email.toLowerCase());
+    const emailKey = await hash(env.PAYPAL_CLIENT_SECRET + '|email|' + answers.email.toLowerCase());
     await consumeLimit(env, 'new:email:' + emailKey, 3600000, 3);
     await consumeLimit(env, 'new:global', 3600000, 100);
   }
-  await env.DB.prepare(`INSERT INTO orders (id, access_hash, intake_json, intake_email, created_at)
-    VALUES (?, ?, ?, ?, ?) ON CONFLICT(access_hash) DO NOTHING`)
-    .bind('CS-' + crypto.randomUUID().replaceAll('-', ''), accessHash, intake, answers.email, Date.now()).run();
+  await env.DB.prepare(`INSERT INTO orders (id, access_hash, intake_json, intake_email, created_at,
+    payment_provider, paypal_environment, paypal_merchant_id)
+    VALUES (?, ?, ?, ?, ?, 'paypal', 'sandbox', ?) ON CONFLICT(access_hash) DO NOTHING`)
+    .bind('CS-' + crypto.randomUUID().replaceAll('-', ''), accessHash, intake, answers.email, Date.now(), env.PAYPAL_MERCHANT_ID).run();
   let order = (await findOrder(env, accessHash))!;
   if (order.intake_json !== intake) throw new HttpError(409, 'This order already has saved answers. Restore them before retrying.');
-  if (!order.razorpay_order_id && order.status === 'creating') {
-    const matches = await provider(env, 'orders?receipt=' + encodeURIComponent(order.id));
-    if (matches.items?.length !== 1) throw new HttpError(409, 'Your payment order requires merchant reconciliation. Please contact CTRLSEQ.');
-    await attachCreatedOrder(env, order, matches.items[0]);
-    order = (await findOrder(env, accessHash))!;
-  }
-  if (await reconcile(env, order)) return paidResponse(context, order);
+  if (await reconcile(env, order, api)) return paidResponse(context, (await findOrder(env, accessHash))!);
   await notifyFormspree(env, order);
-  if (!order.razorpay_order_id) {
-    const claimed = await env.DB.prepare("UPDATE orders SET status = 'creating' WHERE id = ? AND status = 'pending'")
-      .bind(order.id).run();
-    if (!claimed.meta.changes) {
-      throw new HttpError(409, 'Your payment order is being reconciled. Please retry later or contact CTRLSEQ.');
-    }
-    // Never repeat an ambiguous create request. Merchant reconciliation is
-    // required after a lost reply because Orders has no idempotency key.
-    const remote: ProviderOrder = await provider(env, 'orders', { method: 'POST', body: JSON.stringify({
-      amount, currency, receipt: order.id, partial_payment: false, notes: { ctrlseq_order_id: order.id },
-    }) });
-    if (!/^order_[A-Za-z0-9]+$/.test(remote.id) || remote.receipt !== order.id ||
-        remote.amount !== amount || remote.currency !== currency || remote.notes?.ctrlseq_order_id !== order.id) {
-      throw new HttpError(502, 'Payment order requires merchant review.');
-    }
-    await attachCreatedOrder(env, order, remote);
+  if (!order.paypal_order_id) {
+    const release = await claimProvider(env, order, 'create');
+    try {
+      const remote = await api('/v2/checkout/orders', { method: 'POST', body: JSON.stringify({
+        intent: 'CAPTURE', purchase_units: [{ reference_id: order.id, custom_id: order.id, invoice_id: order.id,
+          description: 'CTRLSEQ upfront payment', amount: { currency_code: currency, value: '124.50' },
+          payee: { merchant_id: order.paypal_merchant_id } }],
+        payment_source: { paypal: { experience_context: { brand_name: 'CTRLSEQ', shipping_preference: 'NO_SHIPPING',
+          user_action: 'PAY_NOW', return_url: 'https://ctrlseq.com/intake?paypal=return',
+          cancel_url: 'https://ctrlseq.com/intake?paypal=cancel' } } },
+      }) }, 'C-' + order.id);
+      if (!providerId.test(remote.id || '')) throw new HttpError(409, 'Payment order requires merchant review.');
+      const canonical = await api('/v2/checkout/orders/' + encodeURIComponent(remote.id));
+      await attachCreatedOrder(env, order, canonical);
+    } finally { await release(); }
     order = (await findOrder(env, accessHash))!;
+    if (await reconcile(env, order, api)) return paidResponse(context, (await findOrder(env, accessHash))!);
   }
-  return json({ orderId: order.id, status: 'ready', razorpayOrderId: order.razorpay_order_id,
-    keyId: env.RAZORPAY_KEY_ID, amount, currency });
+  if (!order.paypal_approval_url) throw new HttpError(409, 'Payment confirmation is pending. Please retry shortly.');
+  // Revalidate persisted redirects too. Approval is never inferred from a browser callback.
+  const url = approvalURL({ id: order.paypal_order_id, links: [{ rel: 'approve', method: 'GET', href: order.paypal_approval_url }] });
+  return json({ orderId: order.id, status: 'ready', paypalOrderId: order.paypal_order_id,
+    approvalUrl: url, amount, currency });
 }
-async function webhook(request: Request, env: Env) {
+async function webhook(request: Request, env: Env, api: PayPalAPI) {
   const raw = await bodyText(request, 262144);
-  if (!await validSignature(env.RAZORPAY_WEBHOOK_SECRET, raw, request.headers.get('x-razorpay-signature') || '')) {
+  const headers = request.headers;
+  const values = ['paypal-auth-algo', 'paypal-cert-url', 'paypal-transmission-id', 'paypal-transmission-sig', 'paypal-transmission-time']
+    .map(name => headers.get(name) || '');
+  if (values.some(value => !value || value.length > 2048) || values[0] !== 'SHA256withRSA') {
     throw new HttpError(401, 'Invalid webhook signature.');
   }
-  const event = JSON.parse(raw);
-  if (!['payment.captured', 'order.paid'].includes(event.event)) return json({ received: true });
-  const paymentId = event.payload?.payment?.entity?.id;
-  if (typeof paymentId !== 'string' || !/^pay_[A-Za-z0-9]+$/.test(paymentId)) throw new HttpError(400, 'Missing payment.');
-  const payment: Payment = await provider(env, 'payments/' + paymentId);
-  if (payment.id !== paymentId) throw new HttpError(409, 'Payment could not be verified.');
-  const remote: ProviderOrder = await provider(env, 'orders/' + encodeURIComponent(payment.order_id));
-  let order = await env.DB.prepare('SELECT * FROM orders WHERE razorpay_order_id = ?')
-    .bind(payment.order_id).first<Order>();
+  try {
+    const cert = new URL(values[1]);
+    if (cert.protocol !== 'https:' || !['api.sandbox.paypal.com', 'api-m.sandbox.paypal.com'].includes(cert.hostname) ||
+        cert.username || cert.password || cert.port || !/^\/v1\/notifications\/certs\/[A-Za-z0-9-]+$/.test(cert.pathname) || cert.search || cert.hash) throw new Error();
+  } catch { throw new HttpError(401, 'Invalid webhook certificate.'); }
+  let event;
+  try { event = JSON.parse(raw); } catch { throw new HttpError(400, 'Invalid webhook.'); }
+  if (!event || typeof event !== 'object' || Array.isArray(event)) throw new HttpError(400, 'Invalid webhook.');
+  const verified = await api('/v1/notifications/verify-webhook-signature', { method: 'POST', body: JSON.stringify({
+    auth_algo: values[0], cert_url: values[1], transmission_id: values[2], transmission_sig: values[3],
+    transmission_time: values[4], webhook_id: env.PAYPAL_WEBHOOK_ID, webhook_event: event,
+  }) });
+  if (verified.verification_status !== 'SUCCESS') throw new HttpError(401, 'Invalid webhook signature.');
+  if (!['CHECKOUT.ORDER.APPROVED', 'PAYMENT.CAPTURE.COMPLETED'].includes(event.event_type)) return json({ received: true });
+  const approved = event.event_type === 'CHECKOUT.ORDER.APPROVED';
+  const remoteId = approved ? event.resource?.id : event.resource?.supplementary_data?.related_ids?.order_id;
+  if (!providerId.test(remoteId || '')) throw new HttpError(400, 'Missing payment order.');
+  const remote = await api('/v2/checkout/orders/' + encodeURIComponent(remoteId));
+  if (remote.id !== remoteId) throw new HttpError(409, 'Payment order could not be verified.');
+  let order = await env.DB.prepare('SELECT * FROM orders WHERE paypal_order_id = ?').bind(remoteId).first<Order>();
   if (!order) {
-    const pending = await env.DB.prepare("SELECT * FROM orders WHERE id = ? AND status = 'creating' AND razorpay_order_id IS NULL")
-      .bind(remote.receipt).first<Order>();
-    if (!pending) throw new HttpError(503, 'Order association is pending merchant reconciliation.');
+    // Recover only an existing PayPal create attempt, using canonical ownership metadata.
+    const id = remote.purchase_units?.[0]?.custom_id;
+    const pending = await env.DB.prepare(`SELECT * FROM orders WHERE id = ? AND payment_provider = 'paypal'
+      AND status = 'creating' AND paypal_order_id IS NULL AND paypal_create_attempted_at > 0`).bind(id || '').first<Order>();
+    if (!pending) throw new HttpError(503, 'Order association requires merchant review.');
     await attachCreatedOrder(env, pending, remote);
     order = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(pending.id).first<Order>();
   }
-  await markCaptured(env, order!, payment, remote);
+  checkProviderOrder(order!, remote, env);
+  if (!approved && (remote.purchase_units[0].payments?.captures?.length !== 1 ||
+      remote.purchase_units[0].payments.captures[0].id !== event.resource?.id)) {
+    throw new HttpError(409, 'Payment capture could not be verified.');
+  }
+  if (!await reconcile(env, order!, api)) throw new HttpError(409, 'Payment confirmation is pending.');
   const paidOrder = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(order!.id).first<Order>();
   await notifyFormspree(env, paidOrder!, true);
   return json({ received: true });
@@ -338,12 +427,14 @@ export async function onRequest(context: Context) {
   try {
     const path = new URL(request.url).pathname;
     if (request.method !== 'POST') return json({ error: 'Method not allowed.' }, 405);
-    if (!env.DB || !/^rzp_test_[A-Za-z0-9]+$/.test(env.RAZORPAY_KEY_ID || '') ||
-        !env.RAZORPAY_KEY_SECRET || !env.RAZORPAY_WEBHOOK_SECRET) {
-      throw new HttpError(503, 'Test payments are not configured. Please contact CTRLSEQ.');
+    if (['/api/payments/webhook', '/api/payments/verify'].includes(path)) return json({ error: 'This payment provider is retired.' }, 410);
+    if (!['/api/payments/create', '/api/payments/status', '/api/payments/capture', '/api/payments/paypal/webhook'].includes(path)) return json({ error: 'Not found.' }, 404);
+    if (!env.DB || !env.PAYPAL_CLIENT_ID?.trim() || !env.PAYPAL_CLIENT_SECRET?.trim() ||
+        !/^[A-Z0-9]{13}$/.test(env.PAYPAL_MERCHANT_ID || '') || !/^[A-Za-z0-9-]{5,64}$/.test(env.PAYPAL_WEBHOOK_ID || '')) {
+      throw new HttpError(503, 'Sandbox payments are not configured. Please contact CTRLSEQ.');
     }
-    if (path === '/api/payments/webhook') return await webhook(request, env);
-    if (!['/api/payments/create', '/api/payments/status', '/api/payments/verify'].includes(path)) return json({ error: 'Not found.' }, 404);
+    const api = paypal(env);
+    if (path === '/api/payments/paypal/webhook') return await webhook(request, env, api);
     if (request.headers.get('origin') !== new URL(request.url).origin ||
         !request.headers.get('content-type')?.startsWith('application/json')) throw new HttpError(403, 'Request rejected.');
     let network = '';
@@ -358,24 +449,17 @@ export async function onRequest(context: Context) {
     }
     if (!data || typeof data.accessToken !== 'string' || !/^[a-f0-9]{64}$/.test(data.accessToken)) throw new HttpError(401, 'Order access required.');
     const accessHash = await hash(data.accessToken);
-    if (path.endsWith('/create')) return await create(context, data, accessHash, network);
+    if (path.endsWith('/create')) return await create(context, data, accessHash, network, api);
     const order = await findOrder(env, accessHash);
     if (!order || order.id !== data.orderId) throw new HttpError(404, 'Order not found.');
-    if (path.endsWith('/status')) {
-      if (await reconcile(env, order)) return paidResponse(context, order);
-      return json({ orderId: order.id, status: 'pending' });
+    if (path.endsWith('/capture') && (!providerId.test(data.paypalOrderId || '') || data.paypalOrderId !== order.paypal_order_id)) {
+      throw new HttpError(409, 'Payment order could not be verified.');
     }
-    if (!/^pay_[A-Za-z0-9]+$/.test(data.razorpay_payment_id || '') ||
-        data.razorpay_order_id !== order.razorpay_order_id ||
-        !await validSignature(env.RAZORPAY_KEY_SECRET,
-          order.razorpay_order_id + '|' + data.razorpay_payment_id, data.razorpay_signature || '')) {
-      throw new HttpError(401, 'Payment signature could not be verified.');
+    if (await reconcile(env, order, api)) {
+      const paid = await findOrder(env, accessHash);
+      return paidResponse(context, paid!);
     }
-    const payment = await provider(env, 'payments/' + data.razorpay_payment_id);
-    if (payment.id !== data.razorpay_payment_id) throw new HttpError(409, 'Payment could not be verified.');
-    const remote = await provider(env, 'orders/' + encodeURIComponent(order.razorpay_order_id!));
-    await markCaptured(env, order, payment, remote);
-    return paidResponse(context, order);
+    return json({ orderId: order.id, status: 'pending' });
   } catch (error) {
     if (error instanceof HttpError) return json({ error: error.message }, error.status,
       error.retryAfter ? { 'Retry-After': String(error.retryAfter) } : {});

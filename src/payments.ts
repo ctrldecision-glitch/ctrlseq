@@ -3,24 +3,9 @@ export interface PaymentSession {
   answers: Record<string, string>;
   submitted: boolean;
   orderId?: string;
-}
-interface CheckoutResponse {
-  razorpay_order_id: string;
-  razorpay_payment_id: string;
-  razorpay_signature: string;
-}
-interface Checkout {
-  open(): void;
-  close(): void;
-  on(event: string, handler: () => void): void;
-}
-declare global {
-  interface Window {
-    Razorpay?: new (options: Record<string, unknown>) => Checkout;
-  }
+  paypalOrderId?: string;
 }
 const storageKey = 'ctrlseq-intake-payment-v1';
-let scriptPromise: Promise<void> | undefined;
 
 export function readSession(): PaymentSession {
   const saved = localStorage.getItem(storageKey);
@@ -49,66 +34,42 @@ export async function paymentRequest(path: string, session: PaymentSession, extr
   }
   return data;
 }
-function loadCheckout() {
-  if (window.Razorpay) return Promise.resolve();
-  if (scriptPromise) return scriptPromise;
-  scriptPromise = new Promise<void>((resolve, reject) => {
-    const script = document.createElement('script');
-    const timer = window.setTimeout(() => fail(), 15000);
-    function fail() {
-      window.clearTimeout(timer);
-      script.remove();
-      scriptPromise = undefined;
-      reject(new Error('Checkout could not load. Your answers are saved. Please retry.'));
-    }
-    script.src = 'https://checkout.razorpay.com/v1/checkout.js';
-    script.onload = () => {
-      window.clearTimeout(timer);
-      if (window.Razorpay) resolve();
-      else fail();
-    };
-    script.onerror = fail;
-    document.head.appendChild(script);
-  });
-  return scriptPromise;
-}
 export async function pay(session: PaymentSession) {
   const order = await paymentRequest('create', session, { answers: session.answers });
   session.orderId = order.orderId;
+  session.paypalOrderId = order.paypalOrderId || session.paypalOrderId;
   saveSession(session);
   if (order.status === 'paid') return order;
-  await loadCheckout();
-  const result = await new Promise<CheckoutResponse>((resolve, reject) => {
-    let completed = false;
-    const checkout = new window.Razorpay!({
-      key: order.keyId, order_id: order.razorpayOrderId,
-      amount: order.amount, currency: order.currency,
-      name: 'CTRLSEQ', description: 'Upfront payment',
-      prefill: { email: session.answers.email },
-      notes: { ctrlseq_order_id: order.orderId },
-      handler: (response: CheckoutResponse) => { completed = true; resolve(response); },
-      modal: { ondismiss: () => {
-        if (!completed) reject(new Error('Checkout closed. Your answers are saved. Please retry when ready.'));
-      } },
-    });
-    checkout.on('payment.failed', () => {
-      completed = true;
-      checkout.close();
-      reject(new Error('Payment failed. Your answers are saved. Please retry.'));
-    });
-    checkout.open();
-  });
-  try {
-    return await paymentRequest('verify', session, result);
-  } catch {
-    // Capture and webhooks can arrive after Checkout returns or the network drops.
-    for (let attempt = 0; attempt < 5; attempt++) {
-      await new Promise(resolve => window.setTimeout(resolve, 2000));
-      try {
-        const status = await paymentRequest('status', session);
-        if (status.status === 'paid') return status;
-      } catch { /* Retain the same order for the next reconciliation attempt. */ }
-    }
-    throw new Error('Payment confirmation is pending. Your answers are saved. Please retry to check this order.');
+  const url = new URL(order.approvalUrl);
+  if (url.protocol !== 'https:' || url.hostname !== 'www.sandbox.paypal.com' || url.username || url.password ||
+      url.port || !['/checkoutnow', '/webapps/hermes'].includes(url.pathname) || url.searchParams.get('token') !== session.paypalOrderId) {
+    throw new Error('Checkout could not be verified. Your answers are saved. Please retry.');
   }
+  window.location.assign(url.href);
+  // Keep the existing button busy until the browser leaves for hosted Checkout.
+  return new Promise<never>(() => {});
+}
+export function paypalReturn() {
+  const url = new URL(window.location.href);
+  const action = url.searchParams.get('paypal');
+  if (!['return', 'cancel'].includes(action || '')) return null;
+  const token = url.searchParams.get('token');
+  for (const name of ['paypal', 'token', 'PayerID', 'paymentId', 'ba_token']) url.searchParams.delete(name);
+  window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash);
+  return { action, token };
+}
+export async function completePayPalReturn(session: PaymentSession, token: string | null) {
+  if (!session.orderId || !token || token !== session.paypalOrderId) {
+    throw new Error('Payment order could not be verified. Please contact CTRLSEQ with your order ID.');
+  }
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      const result = await paymentRequest('capture', session, { paypalOrderId: token });
+      if (result.status === 'paid') return result;
+    } catch (error) {
+      if ([400, 401, 403, 404].includes((error as { status?: number }).status || 0)) throw error;
+    }
+    if (attempt < 4) await new Promise(resolve => window.setTimeout(resolve, 2000));
+  }
+  throw new Error('Payment confirmation is pending. Your answers are saved. Please retry to check this order.');
 }

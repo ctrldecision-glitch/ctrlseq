@@ -12,12 +12,16 @@ const migration = readFileSync(new URL('../migrations/0001_orders.sql', import.m
 const nativeFetch = globalThis.fetch;
 const token = 'a'.repeat(64);
 const answers = { landing_page_url: 'https://example.com', ideal_buyer: 'Consultants', conversion_action: 'Book a call', email: 'intake@example.com' };
-const sign = (key, data) => createHmac('sha256', key).update(data).digest('hex');
-
+// A fake PayPal verification service, never a replacement for PayPal's real verification API.
+const sign = data => createHmac('sha256', 'fixture-webhook').update(JSON.stringify(data)).digest('hex');
+const orderId = 'PAYPALORDER0000001';
+const captureId = 'PAYPALCAPTURE00001';
+const merchantId = 'FESCZ97LPB4QE';
 function fixture() {
   const sql = new DatabaseSync(':memory:');
   sql.exec(migration);
   sql.exec(readFileSync(new URL('../migrations/0002_abuse_and_notification_recovery.sql', import.meta.url), 'utf8'));
+  sql.exec(readFileSync(new URL('../migrations/0003_paypal_checkout.sql', import.meta.url), 'utf8'));
   let databaseQueries = 0;
   const DB = { prepare(query) {
     databaseQueries++;
@@ -29,26 +33,57 @@ function fixture() {
       async run() { return { meta: { changes: Number(sql.prepare(query).run(...values).changes) } }; },
     };
   } };
-  const env = { DB, RAZORPAY_KEY_ID: 'rzp_test_fixture', RAZORPAY_KEY_SECRET: 'fixture-secret', RAZORPAY_WEBHOOK_SECRET: 'fixture-webhook' };
+  const env = { DB, PAYPAL_CLIENT_ID: 'fixture-client', PAYPAL_CLIENT_SECRET: 'fixture-secret',
+    PAYPAL_WEBHOOK_ID: 'fixture-webhook-id', PAYPAL_MERCHANT_ID: merchantId };
   let remote, payment;
-  const state = { creates: 0, notifications: [], lostCreate: false, formFailure: false };
+  const orders = new Map(), createKeys = new Map(), captureKeys = new Set();
+  const state = { creates: 0, createPosts: 0, capturePosts: 0, captures: 0, notifications: [], lostCreate: false, formFailure: false, verificationCalls: 0, apiCalls: [] };
   globalThis.fetch = async (url, init = {}) => {
     if (url === 'https://formspree.io/f/mljbqbjn') {
       state.notifications.push(JSON.parse(init.body));
       return Response.json({}, { status: state.formFailure ? 500 : 200 });
     }
-    assert.match(url, /^https:\/\/api\.razorpay\.com\/v1\//);
-    assert.equal(init.headers.Authorization, 'Basic ' + btoa('rzp_test_fixture:fixture-secret'));
-    if (url.endsWith('/orders') && init.method === 'POST') {
+    assert.match(url, /^https:\/\/api-m\.sandbox\.paypal\.com\//, 'Only Sandbox API calls allowed');
+    state.apiCalls.push(url);
+    if (url.endsWith('/v1/oauth2/token')) {
+      assert.equal(init.headers.Authorization, 'Basic ' + btoa('fixture-client:fixture-secret'));
+      assert.equal(init.body, 'grant_type=client_credentials');
+      return Response.json({ access_token: 'fixture-access' }, {status: state.badCredentials ? 401 : 200});
+    }
+    assert.equal(init.headers.Authorization, 'Bearer fixture-access');
+    if (url.endsWith('/v1/notifications/verify-webhook-signature')) {
+      state.verificationCalls++;
+      const data = JSON.parse(init.body);
+      assert.equal(data.webhook_id, env.PAYPAL_WEBHOOK_ID);
+      return Response.json({ verification_status: data.transmission_sig === sign(data.webhook_event) ? 'SUCCESS' : 'FAILURE' });
+    }
+    if (url.endsWith('/v2/checkout/orders') && init.method === 'POST') {
+      state.createPosts++;
+      const key = init.headers['PayPal-Request-Id'];
+      assert.ok(key.startsWith('C-CS-'));
+      if (createKeys.has(key)) return Response.json(createKeys.get(key));
       state.creates++;
-      remote = { ...JSON.parse(init.body), id: 'order_fixture', status: 'created', amount_paid: 0 };
+      const id = state.creates === 1 ? orderId : 'PAYPALORDER' + String(state.creates).padStart(7, '0');
+      remote = { ...JSON.parse(init.body), id, status: 'PAYER_ACTION_REQUIRED',
+        links: [{ rel: 'payer-action', method: 'GET', href: 'https://www.sandbox.paypal.com/checkoutnow?token=' + id }] };
+      createKeys.set(key, remote); orders.set(id, remote);
       if (state.lostCreate) throw new Error('Connection lost after provider created the order');
       return Response.json(remote);
     }
-    if (url.endsWith('/payments/pay_fixture')) return Response.json(payment);
-    if (url.includes('/orders?receipt=')) return Response.json({ items: state.missingReceipt ? [] : [remote] });
-    if (url.endsWith('/orders/order_fixture/payments')) return Response.json({ items: [payment] });
-    if (url.endsWith('/orders/order_fixture')) return Response.json(remote);
+    if (url.endsWith('/v2/payments/captures/' + captureId)) return Response.json(payment);
+    const pathId = url.split('/v2/checkout/orders/')[1]?.split('/')[0];
+    if (pathId && orders.has(pathId)) {
+      const current = orders.get(pathId);
+      if (url.endsWith('/capture') && init.method === 'POST') {
+        state.capturePosts++;
+        assert.equal(init.body, '{}');
+        const key = init.headers['PayPal-Request-Id'];
+        assert.ok(key.startsWith('P-CS-'));
+        if (!captureKeys.has(key)) { captureKeys.add(key); state.captures++; capture(); }
+        if (state.lostCapture) throw new Error('Capture reply lost');
+      }
+      return Response.json(current);
+    }
     throw new Error('Unexpected fetch ' + url);
   };
   const call = async (path, body = {}, extra = {}) => {
@@ -61,139 +96,134 @@ function fixture() {
   const create = () => call('create', { answers });
   const row = () => sql.prepare('SELECT * FROM orders').get();
   const capture = (changes = {}) => {
-    remote.status = 'paid'; remote.amount_paid = 12450;
-    payment = { id: 'pay_fixture', order_id: remote.id, amount: 12450, currency: 'USD', status: 'captured', captured: true, email: 'payment@example.com', ...changes };
+    remote.status = 'COMPLETED';
+    remote.payment_source = { paypal: { email_address: 'payment@example.com', account_id: 'BUYER00000001' } };
+    payment = { id: captureId, amount: { currency_code: 'USD', value: '124.50' }, status: 'COMPLETED', final_capture: true,
+      payee: { merchant_id: merchantId }, supplementary_data: { related_ids: { order_id: remote.id } }, ...changes };
+    remote.purchase_units[0].payments = { captures: [{...payment}] };
   };
-  const verify = (changes = {}) => call('verify', { orderId: row().id, razorpay_order_id: 'order_fixture', razorpay_payment_id: 'pay_fixture',
-    razorpay_signature: sign(env.RAZORPAY_KEY_SECRET, 'order_fixture|pay_fixture'), ...changes });
-  const webhook = async (event = 'payment.captured', signature, whitespace = '') => {
-    const raw = JSON.stringify({ event, payload: { payment: { entity: { id: 'pay_fixture' } } } }) + whitespace;
-    const response = await onRequest({ env, request: new Request('https://ctrlseq.com/api/payments/webhook', {
-      method: 'POST', headers: { 'x-razorpay-signature': signature ?? sign(env.RAZORPAY_WEBHOOK_SECRET, raw) }, body: raw,
+  const verify = (changes = {}) => call('capture', { orderId: row().id, paypalOrderId: orderId, ...changes });
+  const webhook = async (event_type = 'PAYMENT.CAPTURE.COMPLETED', signature, mutate) => {
+    const event = { id: 'WH-FIXTURE', event_type, resource: event_type === 'CHECKOUT.ORDER.APPROVED' ? { id: remote.id } :
+      { id: captureId, supplementary_data: { related_ids: { order_id: remote.id } } } };
+    const sig = signature ?? sign(event);
+    if (mutate) mutate(event);
+    const response = await onRequest({ env, request: new Request('https://ctrlseq.com/api/payments/paypal/webhook', {
+      method: 'POST', headers: { 'paypal-auth-algo': 'SHA256withRSA',
+        'paypal-cert-url': 'https://api.sandbox.paypal.com/v1/notifications/certs/CERT-fixture',
+        'paypal-transmission-id': 'fixture-transmission', 'paypal-transmission-time': new Date().toISOString(),
+        'paypal-transmission-sig': sig }, body: JSON.stringify(event),
     }) });
     return response.status;
   };
-  return { env, state, call, create, capture, verify, webhook, row, sql, get remote() { return remote; }, get databaseQueries() { return databaseQueries; } };
+  return { env, state, call, create, capture, verify, webhook, row, sql, get remote() { return remote; },
+    get payment() { return payment; }, get databaseQueries() { return databaseQueries; } };
 }
 test.afterEach(() => { globalThis.fetch = nativeFetch; });
 
-test('stores intake and shared order ID before creating exact USD deposit', async () => {
+test('stores intake and shared invoice ID before creating exact Sandbox USD deposit', async () => {
   const f = fixture(); const result = await f.create();
-  assert.equal(result.status, 200);
-  assert.equal(result.body.amount, 12450); assert.equal(result.body.currency, 'USD');
+  assert.equal(result.status, 200); assert.equal(result.body.amount, 12450); assert.equal(result.body.currency, 'USD');
   assert.equal(f.state.notifications[0].ctrlseq_order_id, f.row().id);
-  assert.equal(f.remote.receipt, f.row().id); assert.equal(f.remote.notes.ctrlseq_order_id, f.row().id);
-  assert.equal(f.row().outstanding_balance, 24900);
-  assert.ok(f.row().access_hash !== token);
-  assert.equal(result.headers.get('cache-control'), 'no-store');
-  assert.equal(result.body.intake_email, undefined);
+  const unit = f.remote.purchase_units[0];
+  assert.equal(unit.invoice_id, f.row().id); assert.equal(unit.custom_id, f.row().id); assert.equal(unit.reference_id, f.row().id);
+  assert.equal(unit.payee.merchant_id, merchantId); assert.deepEqual(unit.amount, { currency_code: 'USD', value: '124.50' });
+  assert.equal(f.row().outstanding_balance, 24900); assert.equal(f.row().paypal_environment, 'sandbox');
+  assert.notEqual(f.row().access_hash, token); assert.equal(result.headers.get('cache-control'), 'no-store');
+  assert.equal(result.body.intake_email, undefined); assert.equal(result.body.keyId, undefined);
+  assert.equal(result.body.approvalUrl, 'https://www.sandbox.paypal.com/checkoutnow?token=' + orderId);
 });
 test('concurrent and repeated create requests create one order and one notification', async () => {
-  const f = fixture();
-  await Promise.all([f.create(), f.create(), f.create()]);
-  const retry = await f.create();
-  assert.equal(retry.status, 200); assert.equal(f.state.creates, 1); assert.equal(f.state.notifications.length, 1);
+  const f = fixture(); await Promise.all([f.create(), f.create(), f.create()]);
+  assert.equal((await f.create()).status, 200); assert.equal(f.state.creates, 1); assert.equal(f.state.notifications.length, 1);
   assert.equal(f.sql.prepare('SELECT count(*) AS n FROM orders').get().n, 1);
 });
-test('captured payment with different email is verified and only reduces balance once', async () => {
+test('different payment email is matched by order and only reduces balance once', async () => {
   const f = fixture(); await f.create(); f.capture();
-  assert.equal((await f.verify()).status, 200);
-  const paidAt = f.row().paid_at;
-  assert.equal((await f.verify()).status, 200);
-  assert.equal(f.row().paid_at, paidAt); assert.equal(f.row().outstanding_balance, 12450);
+  assert.equal((await f.verify()).status, 200); const paidAt = f.row().paid_at;
+  assert.equal((await f.verify()).status, 200); assert.equal(f.row().paid_at, paidAt); assert.equal(f.row().outstanding_balance, 12450);
   assert.equal(f.row().intake_email, 'intake@example.com'); assert.equal(f.row().payment_email, 'payment@example.com');
+  assert.equal(f.row().paypal_capture_id, captureId);
 });
-test('invalid checkout signature and substituted order ID are rejected', async () => {
+test('substituted provider order ID and unknown capability are rejected', async () => {
   const f = fixture(); await f.create(); f.capture();
-  assert.equal((await f.verify({ razorpay_signature: '0'.repeat(64) })).status, 401);
-  assert.equal((await f.verify({ razorpay_order_id: 'order_other' })).status, 401);
-  assert.equal(f.row().status, 'ready');
+  assert.equal((await f.verify({paypalOrderId:'OTHERORDER0000001'})).status, 409);
+  assert.equal((await f.verify({accessToken:'b'.repeat(64)})).status, 404); assert.equal(f.row().status, 'ready');
 });
 for (const [name, changes] of [
-  ['incorrect amount', { amount: 12449 }], ['incorrect currency', { currency: 'INR' }],
-  ['wrong order ownership', { order_id: 'order_other' }], ['failed payment', { status: 'failed', captured: false }],
-  ['authorized payment', { status: 'authorized', captured: false }],
-]) {
-  test(name + ' never marks paid', async () => {
-    const f = fixture(); await f.create(); f.capture(changes);
-    assert.equal((await f.verify()).status, 409); assert.equal(f.row().status, 'ready');
-  });
-}
-test('cancelled or interrupted checkout reuses its order and reconciles capture', async () => {
-  const f = fixture(); await f.create();
-  assert.equal((await f.call('status', { orderId: f.row().id })).body.status, 'pending');
-  await f.create(); assert.equal(f.state.creates, 1);
-  f.capture();
-  assert.equal((await f.call('status', { orderId: f.row().id })).body.status, 'paid');
-  assert.equal((await f.create()).body.status, 'paid'); assert.equal(f.state.creates, 1);
+  ['incorrect amount', {amount:{currency_code:'USD',value:'124.49'}}], ['incorrect currency', {amount:{currency_code:'INR',value:'124.50'}}],
+  ['wrong order ownership', {supplementary_data:{related_ids:{order_id:'OTHERORDER0000001'}}}],
+  ['failed capture', {status:'FAILED'}], ['pending capture', {status:'PENDING'}],
+  ['wrong merchant', {payee:{merchant_id:'OTHER00000001'}}], ['partial capture', {final_capture:false}],
+]) test(name + ' never marks paid', async () => {
+  const f = fixture(); await f.create(); f.capture(changes);
+  assert.equal((await f.verify()).status, 409); assert.equal(f.row().status, 'ready');
 });
-test('duplicate and out of order captured/paid webhooks are idempotent', async () => {
-  const f = fixture(); await f.create(); f.capture();
-  assert.equal(await f.webhook('order.paid'), 200);
-  const paidAt = f.row().paid_at;
-  assert.equal(await f.webhook(), 200); assert.equal(await f.webhook(), 200);
-  assert.equal(f.row().paid_at, paidAt); assert.equal(f.row().outstanding_balance, 12450);
-  assert.equal(f.state.notifications.filter(n => n.payment_status === 'paid').length, 1);
+test('cancelled or interrupted checkout reuses the order and discovers completed capture', async () => {
+  const f = fixture(); await f.create(); assert.equal((await f.call('status',{orderId:f.row().id})).body.status,'pending');
+  await f.create(); assert.equal(f.state.creates,1); f.capture();
+  assert.equal((await f.call('status',{orderId:f.row().id})).body.status,'paid');
+  assert.equal((await f.create()).body.status,'paid'); assert.equal(f.state.creates,1);
 });
-test('invalid webhook HMAC and changed raw bytes are rejected', async () => {
-  const f = fixture(); await f.create(); f.capture();
-  assert.equal(await f.webhook('payment.captured', '0'.repeat(64)), 401);
-  const raw = JSON.stringify({ event: 'payment.captured', payload: { payment: { entity: { id: 'pay_fixture' } } } });
-  assert.equal(await f.webhook('payment.captured', sign(f.env.RAZORPAY_WEBHOOK_SECRET, raw), '\n'), 401);
-  assert.equal(f.row().status, 'ready');
+test('approval triggers server capture with stable key and recovers a lost capture reply', async () => {
+  const f = fixture(); await f.create(); f.remote.status='APPROVED'; f.state.lostCapture=true;
+  assert.equal((await f.verify()).body.status,'paid'); assert.equal(f.state.captures,1);
+  await f.verify(); assert.equal(f.state.capturePosts,1);
 });
-test('webhook checks actual amount and provider receipt', async () => {
-  const f = fixture(); await f.create(); f.capture({ amount: 1 });
-  assert.equal(await f.webhook(), 409);
-  f.capture(); f.remote.receipt = 'CS-other';
-  assert.equal(await f.webhook(), 409); assert.equal(f.row().status, 'ready');
+test('duplicate and reordered approved/completed webhooks are idempotent', async () => {
+  const f=fixture(); await f.create(); f.remote.status='APPROVED';
+  assert.equal(await f.webhook('CHECKOUT.ORDER.APPROVED'),200); const paidAt=f.row().paid_at;
+  assert.equal(await f.webhook(),200); assert.equal(await f.webhook(),200);
+  assert.equal(f.row().paid_at,paidAt); assert.equal(f.state.captures,1);
+  assert.equal(f.state.notifications.filter(n=>n.payment_status==='paid').length,1);
+});
+test('webhooks use authenticated PayPal verification and reject changed event content', async () => {
+  const f=fixture(); await f.create(); f.capture();
+  assert.equal(await f.webhook(undefined,'invalid'),401);
+  assert.equal(await f.webhook(undefined,undefined,event=>{event.resource.id='OTHER00000001';}),401);
+  assert.equal(f.state.verificationCalls,2); assert.equal(f.row().status,'ready');
+});
+test('webhook checks canonical amount, merchant and invoice', async () => {
+  const f=fixture(); await f.create(); f.capture({amount:{currency_code:'USD',value:'0.01'}});
+  assert.equal(await f.webhook(),409); f.capture(); f.remote.purchase_units[0].invoice_id='CS-other';
+  assert.equal(await f.webhook(),409); assert.equal(f.row().status,'ready');
 });
 test('unknown token, wrong origin, and public reads cannot expose records', async () => {
-  const f = fixture(); await f.create();
-  assert.equal((await f.call('status', { orderId: f.row().id, accessToken: 'b'.repeat(64) })).status, 404);
-  assert.equal((await f.call('status', { orderId: f.row().id }, { Origin: 'https://evil.example' })).status, 403);
-  const response = await onRequest({ env: f.env, request: new Request('https://ctrlseq.com/api/payments/status') });
-  assert.equal(response.status, 405);
+  const f=fixture(); await f.create();
+  assert.equal((await f.call('status',{orderId:f.row().id,accessToken:'b'.repeat(64)})).status,404);
+  assert.equal((await f.call('status',{orderId:f.row().id},{Origin:'https://evil.example'})).status,403);
+  assert.equal((await onRequest({env:f.env,request:new Request('https://ctrlseq.com/api/payments/status')})).status,405);
 });
-test('invalid fields cannot create an order, and persisted answers cannot be replaced', async () => {
-  const f = fixture();
-  assert.equal((await f.call('create', { answers: { ...answers, email: 'invalid' } })).status, 400);
-  assert.equal(f.row(), undefined);
-  await f.create();
-  assert.equal((await f.call('create', { answers: { ...answers, email: 'other@example.com' } })).status, 409);
+test('invalid fields cannot create an order and saved answers cannot be replaced', async () => {
+  const f=fixture(); assert.equal((await f.call('create',{answers:{...answers,email:'invalid'}})).status,400); assert.equal(f.row(),undefined);
+  await f.create(); assert.equal((await f.call('create',{answers:{...answers,email:'other@example.com'}})).status,409);
 });
-test('lost provider creation response recovers by receipt without a second charge', async () => {
-  const f = fixture(); f.state.lostCreate = true;
-  assert.equal((await f.create()).status, 503); assert.equal(f.row().status, 'creating');
-  assert.equal((await f.create()).status, 200); assert.equal(f.state.creates, 1);
+test('lost creation response retries the same provider request ID without another order', async () => {
+  const f=fixture(); f.state.lostCreate=true; assert.equal((await f.create()).status,503);
+  assert.equal((await f.create()).status,200); assert.equal(f.state.createPosts,2); assert.equal(f.state.creates,1);
 });
-test('Formspree failure retains intake and blocks checkout until notification succeeds', async () => {
-  const f = fixture(); f.state.formFailure = true;
-  assert.equal((await f.create()).status, 502); assert.ok(f.row().intake_json); assert.equal(f.state.creates, 0);
-  f.state.formFailure = false; assert.equal((await f.create()).status, 200); assert.equal(f.state.creates, 1);
+test('Formspree outage retains answers and blocks checkout until intake notification succeeds', async () => {
+  const f=fixture(); f.state.formFailure=true; assert.equal((await f.create()).status,502); assert.ok(f.row().intake_json); assert.equal(f.state.creates,0);
+  f.state.formFailure=false; assert.equal((await f.create()).status,200);
 });
-test('live keys are rejected', async () => {
-  const f = fixture(); f.env.RAZORPAY_KEY_ID = 'rzp_live_disallowed';
-  assert.equal((await f.create()).status, 503); assert.equal(f.state.creates, 0);
+test('configuration fails closed and credentials are never returned; all API hosts are Sandbox', async () => {
+  const f=fixture(); delete f.env.PAYPAL_WEBHOOK_ID; assert.equal((await f.create()).status,503); assert.equal(f.state.creates,0);
+  f.env.PAYPAL_WEBHOOK_ID='fixture-webhook-id'; f.state.badCredentials=true;
+  const result=await f.create(); assert.equal(result.status,502); assert.equal(JSON.stringify(result.body).includes('fixture-secret'),false);
 });
-
-test('ambiguous creation with no receipt match stays locked', async () => {
-  const f = fixture(); f.state.lostCreate = true; f.state.missingReceipt = true;
-  await f.create();
-  assert.equal((await f.create()).status, 409); assert.equal(f.state.creates, 1);
+test('ambiguous creation outside idempotency retention stays locked', async () => {
+  const f=fixture(); f.state.lostCreate=true; await f.create();
+  f.sql.prepare('UPDATE orders SET paypal_create_attempted_at = ?').run(Date.now()-5*3600000);
+  assert.equal((await f.create()).status,409); assert.equal(f.state.createPosts,1);
 });
-test('webhook recovers an order association after a lost creation response', async () => {
-  const f = fixture(); f.state.lostCreate = true;
-  await f.create(); f.capture();
-  assert.equal(await f.webhook(), 200); assert.equal(f.row().status, 'paid');
+test('webhook recovers association after lost creation reply using canonical ownership', async () => {
+  const f=fixture(); f.state.lostCreate=true; await f.create(); f.capture();
+  assert.equal(await f.webhook(),200); assert.equal(f.row().status,'paid');
 });
-
-test('paid notification failure retries through webhook without changing payment', async () => {
-  const f = fixture(); await f.create(); f.capture(); f.state.formFailure = true;
-  assert.equal(await f.webhook(), 502);
-  assert.equal(f.row().status, 'paid'); assert.equal(f.row().formspree_paid_status, 'pending');
-  f.state.formFailure = false;
-  assert.equal(await f.webhook(), 200); assert.equal(f.row().formspree_paid_status, 'sent');
+test('failed paid notification retries via webhook without changing payment', async () => {
+  const f=fixture(); await f.create(); f.capture(); f.state.formFailure=true;
+  assert.equal(await f.webhook(),502); assert.equal(f.row().status,'paid'); assert.equal(f.row().formspree_paid_status,'pending');
+  f.state.formFailure=false; assert.equal(await f.webhook(),200); assert.equal(f.row().formspree_paid_status,'sent');
 });
 
 const rotatingToken = number => number.toString(16).padStart(64, '0');
@@ -311,7 +341,7 @@ test('verification dispatches paid notification without a webhook', async () => 
   assert.equal((await f.verify()).status, 200);
   const notification = f.state.notifications.find(item => item.payment_status === 'paid');
   assert.equal(notification.notification_id, 'paid:' + f.row().id);
-  assert.equal(notification.razorpay_payment_id, 'pay_fixture');
+  assert.equal(notification.paypal_capture_id, captureId);
   assert.equal(f.row().formspree_paid_status, 'sent');
   await f.verify();
   assert.equal(f.state.notifications.filter(item => item.payment_status === 'paid').length, 1);
@@ -378,7 +408,7 @@ test('overlapping webhook, recovery and customer requests process one paid notif
   assert.deepEqual(await recoverPaidNotifications(f.env), { examined: 0, failed: 0 });
   assert.equal((await f.verify()).status, 200);
   assert.equal((await f.call('status', { orderId: f.row().id })).body.status, 'paid');
-  assert.equal(await f.webhook('order.paid'), 200);
+  assert.equal(await f.webhook('CHECKOUT.ORDER.APPROVED'), 200);
   release(); assert.equal(await webhook, 200);
   assert.equal(f.state.notifications.filter(item => item.payment_status === 'paid').length, 1);
 });
@@ -461,4 +491,97 @@ test('failed old notifications do not starve newer pending rows', async () => {
     assert.equal(f.sql.prepare('SELECT formspree_paid_status FROM orders WHERE id = ?').get('CS-backlog' + index).formspree_paid_status, 'sent');
   }
   assert.deepEqual(await recoverPaidNotifications(f.env), { examined: 5, failed: 0 });
+});
+
+for (const [name, mutate] of [
+  ['order intent',r=>{r.intent='AUTHORIZE';}],
+  ['purchase unit count',r=>{r.purchase_units.push({...r.purchase_units[0]});}],
+  ['order amount',r=>{r.purchase_units[0].amount.value='1.00';}],
+  ['order currency',r=>{r.purchase_units[0].amount.currency_code='EUR';}],
+  ['order merchant',r=>{r.purchase_units[0].payee.merchant_id='OTHER00000001';}],
+  ['order reference',r=>{r.purchase_units[0].reference_id='CS-other';}],
+  ['order custom ID',r=>{r.purchase_units[0].custom_id='CS-other';}],
+]) test('canonical '+name+' is verified before accepting capture',async()=>{
+  const f=fixture(); await f.create(); f.capture(); mutate(f.remote);
+  assert.equal((await f.verify()).status,409); assert.equal(f.row().status,'ready');
+});
+test('capture detail is independently verified rather than trusting the embedded capture',async()=>{
+  const f=fixture(); await f.create(); f.capture(); f.payment.payee.merchant_id='OTHER00000001';
+  assert.equal((await f.verify()).status,409); assert.equal(f.row().status,'ready');
+});
+test('multiple or mismatched webhook captures cannot confirm payment',async()=>{
+  const f=fixture(); await f.create(); f.capture();
+  f.remote.purchase_units[0].payments.captures.push({...f.remote.purchase_units[0].payments.captures[0]});
+  assert.equal((await f.verify()).status,409);
+  f.capture();
+  const before=globalThis.fetch;
+  globalThis.fetch=(url,init)=>{
+    if(url.endsWith('/verify-webhook-signature')) return Response.json({verification_status:'SUCCESS'});
+    return before(url,init);
+  };
+  assert.equal(await f.webhook(undefined,undefined,e=>{e.resource.id='OTHER00000001';}),409);
+  assert.equal(f.row().status,'ready');
+});
+test('capture retention deadline blocks new POST but still recovers a completed capture',async()=>{
+  const f=fixture(); await f.create(); f.remote.status='APPROVED';
+  f.sql.prepare('UPDATE orders SET paypal_capture_attempted_at = ?').run(Date.now()-5*3600000);
+  assert.equal((await f.verify()).status,409); assert.equal(f.state.capturePosts,0);
+  f.capture(); assert.equal((await f.verify()).body.status,'paid');
+});
+test('pending capture is never charged again',async()=>{
+  const f=fixture(); await f.create(); f.capture({status:'PENDING'}); f.remote.status='APPROVED';
+  assert.equal((await f.verify()).body.status,'pending');
+  assert.equal((await f.verify()).body.status,'pending'); assert.equal(f.state.capturePosts,0);
+});
+test('active capture leases block duplicate POST and expired leases are reclaimed',async()=>{
+  const f=fixture(); await f.create(); f.remote.status='APPROVED';
+  f.sql.prepare('UPDATE orders SET paypal_capture_lease_until = ?, paypal_capture_lease_token = ?').run(Date.now()+60000,'crashed');
+  assert.equal((await f.verify()).status,409); assert.equal(f.state.capturePosts,0);
+  f.sql.prepare('UPDATE orders SET paypal_capture_lease_until = 0').run();
+  assert.equal((await f.verify()).body.status,'paid'); assert.equal(f.state.captures,1);
+  assert.equal(f.row().paypal_capture_lease_token,null);
+});
+test('concurrent approval webhook and authenticated capture do not duplicate charges or confirmations',async()=>{
+  const f=fixture(); await f.create(); f.remote.status='APPROVED';
+  await Promise.all([f.verify(),f.verify(),f.webhook('CHECKOUT.ORDER.APPROVED')]);
+  assert.equal((await f.verify()).body.status,'paid'); assert.equal(f.state.captures,1);
+  assert.equal(f.state.notifications.filter(n=>n.payment_status==='paid').length,1);
+});
+test('missing webhook headers and non-Sandbox cert URLs reject before OAuth or database side effects',async()=>{
+  const f=fixture();
+  for(const cert of ['', 'https://api.paypal.com/v1/notifications/certs/X','https://evil.example/v1/notifications/certs/X']) {
+    const result=await f.call('paypal/webhook',{}, {'paypal-auth-algo':'SHA256withRSA','paypal-cert-url':cert,
+      'paypal-transmission-id':'X','paypal-transmission-sig':'X','paypal-transmission-time':new Date().toISOString()});
+    assert.equal(result.status,401);
+  }
+  assert.equal(f.state.apiCalls.length,0); assert.equal(f.row(),undefined);
+});
+test('unsafe or mismatched persisted approval destinations cannot redirect customers',async()=>{
+  const f=fixture(); await f.create();
+  for(const url of ['https://www.paypal.com/checkoutnow?token='+orderId,
+    'https://evil.example/checkoutnow?token='+orderId, 'https://www.sandbox.paypal.com/checkoutnow?token=OTHER00000001']) {
+    f.sql.prepare('UPDATE orders SET paypal_approval_url = ?').run(url);
+    assert.equal((await f.create()).status,409);
+  }
+});
+test('migration preserves historical Razorpay records and prevents automatic cross-provider replacement',async()=>{
+  const f=fixture(); await f.create();
+  f.sql.prepare("UPDATE orders SET payment_provider='razorpay', paypal_order_id=NULL, paypal_environment=NULL, razorpay_order_id='order_historical'").run();
+  assert.equal((await f.create()).status,409); assert.equal(f.state.creates,1);
+  f.sql.prepare("UPDATE orders SET status='paid', razorpay_payment_id='pay_historical', outstanding_balance=12450, paid_at=12345").run();
+  assert.equal((await f.call('status',{orderId:f.row().id})).body.status,'paid');
+  assert.equal(f.row().razorpay_payment_id,'pay_historical'); assert.equal(f.row().paid_at,12345);
+  const db=new DatabaseSync(':memory:'); db.exec(migration);
+  db.exec(readFileSync(new URL('../migrations/0002_abuse_and_notification_recovery.sql',import.meta.url),'utf8'));
+  db.prepare("INSERT INTO orders(id,access_hash,intake_json,intake_email,razorpay_order_id,razorpay_payment_id,status,created_at,paid_at) VALUES (?,?,?,?,?,?,'paid',?,?)")
+    .run('CS-old','hash',JSON.stringify(answers),answers.email,'order_old','pay_old',123,456);
+  const before=db.prepare('SELECT * FROM orders').get();
+  db.exec(readFileSync(new URL('../migrations/0003_paypal_checkout.sql',import.meta.url),'utf8'));
+  const after=db.prepare('SELECT * FROM orders').get();
+  for(const key of Object.keys(before)) assert.equal(after[key],before[key]);
+  assert.equal(after.payment_provider,'razorpay'); db.close();
+});
+test('Razorpay checkout and webhook routes are retired without requiring or removing historical credentials',async()=>{
+  const f=fixture(); assert.equal((await f.call('webhook')).status,410); assert.equal((await f.call('verify')).status,410);
+  assert.equal(f.state.apiCalls.length,0);
 });

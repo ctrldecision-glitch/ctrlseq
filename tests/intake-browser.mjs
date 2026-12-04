@@ -65,40 +65,49 @@ try {
 
   await call('Network.setBlockedURLs', { urls: ['*://formspree.io/*', '*://fonts.gstatic.com/*', '*://checkout.razorpay.com/*'] });
   await call('Page.addScriptToEvaluateOnNewDocument', { source: `
-    window.paymentMode = 'cancel';
-    window.verifiedPaid = false;
-    window.checkoutOpens = 0;
     window.apiRequests = [];
-    window.Razorpay = class {
-      constructor(options) { this.options = options; }
-      on(event, handler) { this.failed = handler; }
-      close() {}
-      open() {
-        window.checkoutOpens++;
-        if (window.paymentMode === 'cancel') this.options.modal.ondismiss();
-        else if (window.paymentMode === 'failure') this.failed();
-        else this.options.handler({ razorpay_order_id: 'order_fixture', razorpay_payment_id: 'pay_fixture', razorpay_signature: 'fixture' });
-      }
-    };
     const nativeFetch = window.fetch.bind(window);
     window.fetch = (url, options) => {
       if (!String(url).startsWith('/api/payments/')) return nativeFetch(url, options);
       const data = JSON.parse(options.body);
       window.apiRequests.push({url, data});
+      const paid = localStorage.getItem('fixturePaid') === 'true';
+      const mode = localStorage.getItem('fixtureMode') || 'cancel';
       if (String(url).endsWith('/create')) {
-        return Promise.resolve(Response.json({orderId: 'CS-fixture', status: window.verifiedPaid ? 'paid' : 'ready',
-          razorpayOrderId: 'order_fixture', keyId: 'rzp_test_fixture', amount: 12450, currency: 'USD'}));
+        if (window.holdCreate) return new Promise(resolve => {window.releaseCreate = () => resolve(Response.json({error:'Interrupted test request'}, {status:502}));});
+        if (mode === 'failure') return Promise.resolve(Response.json({error:'Payment service is unavailable. Your answers are saved. Please retry.'}, {status:502}));
+        return Promise.resolve(Response.json({orderId:'CS-fixture', status:paid?'paid':'ready', paypalOrderId:'PAYPALORDER0000001',
+          approvalUrl:'https://www.sandbox.paypal.com/checkoutnow?token=PAYPALORDER0000001',amount:12450,currency:'USD'}));
       }
-      if (String(url).endsWith('/verify')) {
-        if (window.paymentMode === 'pending') return Promise.resolve(Response.json({error: 'Capture pending'}, {status: 409}));
-        window.verifiedPaid = true;
+      if (String(url).endsWith('/capture')) {
+        if (mode === 'pending') return Promise.resolve(Response.json({orderId:'CS-fixture',status:'pending'}));
+        if (data.paypalOrderId !== 'PAYPALORDER0000001') return Promise.resolve(Response.json({error:'Wrong order'}, {status:409}));
+        localStorage.setItem('fixturePaid','true');
+        return Promise.resolve(Response.json({orderId:'CS-fixture',status:'paid'}));
       }
-      return Promise.resolve(Response.json({orderId: 'CS-fixture', status: window.verifiedPaid ? 'paid' : 'pending'}));
+      return Promise.resolve(Response.json({orderId:'CS-fixture',status:paid?'paid':'pending'}));
     };
   ` });
   const origin = process.argv[2] || 'http://127.0.0.1:8788';
-  for (const [name, width, height] of [['desktop', 1440, 1000], ['mobile', 390, 844]]) {
-    await call('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: name === 'mobile' });
+  // Fulfill a fake hosted approval page before network access. No real account or payment is used.
+  let checkoutOpens = 0;
+  let checkoutAction = 'cancel';
+  await call('Fetch.enable', { patterns: [{urlPattern:'https://www.sandbox.paypal.com/*', requestStage:'Request'}] });
+  async function fulfillCheckout(requestId, action) {
+    const target=origin+'/intake?paypal='+action+'&token=PAYPALORDER0000001&PayerID=FIXTURE';
+    const html='<!doctype html><title>Mock Sandbox approval</title><script>location.replace('+JSON.stringify(target)+')</script>';
+    await call('Fetch.fulfillRequest',{requestId,responseCode:200,
+      responseHeaders:[{name:'Content-Type',value:'text/html'}],body:Buffer.from(html).toString('base64')});
+  }
+  ws.addEventListener('message', ({data}) => {
+    const msg=JSON.parse(data);
+    if (msg.method !== 'Fetch.requestPaused') return;
+    checkoutOpens++;
+    fulfillCheckout(msg.params.requestId, checkoutAction).catch(()=>{});
+  });
+  for (const [name, width, height] of [['desktop',1440,1000],['tablet',768,1024],['mobile',390,844],['small-mobile',320,740]]) {
+    checkoutAction = 'cancel';
+    await call('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 768 });
     await call('Page.navigate', { url: origin + '/intake' });
     await eventually(() => evaluate('!!document.querySelector("#email")').catch(() => false), 'intake');
     await evaluate('localStorage.clear(); true');
@@ -128,38 +137,50 @@ try {
       document.querySelector('#action').value = 'Book a call';
       document.querySelector('#email').value = 'intake@example.com';
       document.querySelector('#buyer').dispatchEvent(new Event('input', {bubbles:true}));
+      window.holdCreate=true;
       document.querySelector('button').click();
       true;
     `);
-    await eventually(() => evaluate('document.querySelector("[role=alert]")?.textContent.includes("Checkout closed")'), 'cancellation');
+    await eventually(() => evaluate('!!window.releaseCreate'), 'busy checkout request');
+    assert.equal(await evaluate('document.querySelector("button").disabled'), true);
+    // Simulate a persisted-page restore while checkout is busy, without navigating.
+    await evaluate('window.dispatchEvent(new PageTransitionEvent("pageshow", {persisted:true})); true');
+    await eventually(() => evaluate('!document.querySelector("button").disabled'), 'Browser Back restores retry button');
+    assert.equal(await evaluate('document.querySelector("[role=status]") === null'), true);
+    await evaluate('window.releaseCreate(); window.holdCreate=false; true');
+    await eventually(() => evaluate('document.querySelector("[role=alert]")?.textContent.includes("Interrupted test request")'), 'interrupted creation');
+    await evaluate('document.querySelector("button").click(); true');
+    await eventually(() => evaluate('document.querySelector("[role=alert]")?.textContent.includes("Checkout closed")').catch(()=>false), 'cancellation');
+    assert.equal(await evaluate('location.search'), '');
     assert.equal(await evaluate('document.querySelector("[role=status]") === null'), true);
     await call('Page.reload');
     await eventually(() => evaluate('document.querySelector("#buyer")?.value === "Smoke audience"').catch(() => false), 'restored answers');
-    await evaluate("window.paymentMode='failure'; document.querySelector('button').click(); true");
-    await eventually(() => evaluate('document.querySelector("[role=alert]")?.textContent.includes("Payment failed")'), 'failure');
-    await evaluate("window.paymentMode='pending'; document.querySelector('button').click(); true");
-    await eventually(() => evaluate('document.querySelector("[role=alert]")?.textContent.includes("confirmation is pending")'), 'unconfirmed capture');
+    await evaluate("localStorage.setItem('fixtureMode','failure'); document.querySelector('button').click(); true");
+    await eventually(() => evaluate('document.querySelector("[role=alert]")?.textContent.includes("Payment service is unavailable")'), 'failure');
+    checkoutAction='return';
+    await evaluate("localStorage.setItem('fixtureMode','pending'); document.querySelector('button').click(); true");
+    await eventually(() => evaluate('document.querySelector("[role=alert]")?.textContent.includes("confirmation is pending")').catch(()=>false), 'unconfirmed capture');
     assert.equal(await evaluate('document.querySelector("[role=status]") === null'), true);
     // A late capture is discovered on reconnect without opening another Checkout.
-    const opens = await evaluate('window.checkoutOpens');
-    await evaluate("window.verifiedPaid=true; window.dispatchEvent(new Event('online')); true");
+    const opens = checkoutOpens;
+    await evaluate("localStorage.setItem('fixturePaid','true'); window.dispatchEvent(new Event('online')); true");
     await eventually(() => evaluate('document.querySelector("[role=status]")?.textContent.includes("Payment received. Order CS-fixture")'), 'late capture reconciliation');
-    assert.equal(await evaluate('window.checkoutOpens'), opens);
+    assert.equal(checkoutOpens, opens);
     assert.equal(await evaluate('document.querySelector("button").disabled'), true);
     // Fresh session exercises the normal Checkout handler and verification.
     await evaluate('localStorage.clear(); true');
     await call('Page.reload');
     await eventually(() => evaluate('!!document.querySelector("#email")').catch(() => false), 'fresh success');
     await evaluate(`
-      window.paymentMode='success';
+      localStorage.setItem('fixtureMode','success');
       document.querySelector('#url').value='https://example.com/';
       document.querySelector('#buyer').value='Smoke audience';
       document.querySelector('#action').value='Book a call';
       document.querySelector('#email').value='intake@example.com';
       document.querySelector('button').click(); true;
     `);
-    await eventually(() => evaluate('document.querySelector("[role=status]")?.textContent.includes("Payment received.")'), 'successful verified payment');
-    console.log(name + ' passed layout, toggles, cancellation, failure, reload recovery, pending capture, reconnect, and successful verification');
+    await eventually(() => evaluate('document.querySelector("[role=status]")?.textContent.includes("Payment received.")').catch(()=>false), 'successful verified payment');
+    console.log(name + ' passed layout, toggles, Back restoration, cancellation, failure, reload recovery, pending capture, reconnect, and successful verification');
   }
   assert.deepEqual(exceptions, [], 'Unexpected browser runtime exceptions');
 } finally {
