@@ -42,7 +42,7 @@ function fixture() {
     PAYPAL_WEBHOOK_ID: 'fixture-webhook-id', PAYPAL_MERCHANT_ID: merchantId };
   let remote, payment;
   const orders = new Map(), createKeys = new Map(), captureKeys = new Set();
-  const state = { creates: 0, createPosts: 0, capturePosts: 0, captures: 0, notifications: [], lostCreate: false, formFailure: false, verificationCalls: 0, apiCalls: [] };
+  const state = { creates: 0, createPosts: 0, createRequests: [], capturePosts: 0, captures: 0, notifications: [], lostCreate: false, formFailure: false, verificationCalls: 0, apiCalls: [] };
   globalThis.fetch = async (url, init = {}) => {
     if (url === 'https://formspree.io/f/mljbqbjn') {
       state.notifications.push(JSON.parse(init.body));
@@ -65,6 +65,7 @@ function fixture() {
     if (url.endsWith('/v2/checkout/orders') && init.method === 'POST') {
       state.createPosts++;
       const key = init.headers['PayPal-Request-Id'];
+      state.createRequests.push({key, body:init.body});
       assert.ok(key.startsWith('C-CS-'));
       if (createKeys.has(key)) return Response.json(createKeys.get(key));
       state.creates++;
@@ -143,6 +144,47 @@ test('concurrent and repeated create requests create one order and one notificat
   assert.equal((await f.create()).status, 200); assert.equal(f.state.creates, 1); assert.equal(f.state.notifications.length, 1);
   assert.equal(f.sql.prepare('SELECT count(*) AS n FROM orders').get().n, 1);
 });
+test('hosted checkout requests the supported guest landing page without collecting card data or changing payment terms',async()=>{
+  const f=fixture(); assert.equal((await f.create()).status,200);
+  assert.deepEqual(f.remote.payment_source,{paypal:{experience_context:{
+    brand_name:'CTRLSEQ',shipping_preference:'NO_SHIPPING',landing_page:'GUEST_CHECKOUT',user_action:'PAY_NOW',
+    return_url:'https://ctrlseq.com/intake?paypal=return',cancel_url:'https://ctrlseq.com/intake?paypal=cancel',
+  }}});
+  assert.equal(f.remote.intent,'CAPTURE');
+  assert.deepEqual(f.remote.purchase_units[0].amount,{currency_code:'USD',value:'124.50'});
+  assert.equal(f.row().total,24900); assert.equal(f.row().paid_at,null);
+  assert.equal(f.state.apiCalls.filter(url=>url.includes('/v2/checkout/orders/')).length,0);
+});
+test('guest capture can omit a PayPal account ID and still requires canonical verification and one notification',async()=>{
+  const f=fixture(); await f.create(); f.capture();
+  f.remote.payment_source={paypal:{email_address:'guest@example.com'}};
+  assert.equal((await f.verify()).body.status,'paid');
+  assert.equal(f.row().paypal_payer_id,null);
+  assert.equal(f.row().payment_email,'guest@example.com');
+  assert.equal(f.row().intake_email,'intake@example.com');
+  assert.equal(f.row().paypal_capture_id,captureId);
+  assert.equal(f.row().outstanding_balance,12450);
+  const paidAt=f.row().paid_at;
+  assert.equal(await f.webhook(),200); assert.equal((await f.verify()).body.status,'paid');
+  assert.equal(f.row().paid_at,paidAt);
+  assert.equal(f.state.notifications.filter(n=>n.payment_status==='paid').length,1);
+});
+test('guest checkout preference never substitutes for a completed capture',async()=>{
+  const f=fixture(); await f.create();
+  assert.equal((await f.verify()).body.status,'pending'); assert.equal(f.row().paid_at,null);
+  f.capture({status:'PENDING'}); f.remote.payment_source={paypal:{email_address:'guest@example.com'}};
+  assert.equal((await f.verify()).status,409); assert.equal(f.row().paid_at,null);
+  assert.equal(f.state.notifications.filter(n=>n.payment_status==='paid').length,0);
+});
+test('an existing hosted order without a guest preference is reused instead of replaced',async()=>{
+  const f=fixture(); await f.create();
+  delete f.remote.payment_source.paypal.experience_context.landing_page;
+  const stored={...f.row()};
+  const result=await f.create();
+  assert.equal(result.status,200); assert.equal(result.body.paypalOrderId,stored.paypal_order_id);
+  assert.equal(f.state.createPosts,1); assert.equal(f.state.creates,1);
+  assert.deepEqual({...f.row()},stored);
+});
 test('different payment email is matched by order and only reduces balance once', async () => {
   const f = fixture(); await f.create(); f.capture();
   assert.equal((await f.verify()).status, 200); const paidAt = f.row().paid_at;
@@ -206,6 +248,8 @@ test('invalid fields cannot create an order and saved answers cannot be replaced
 test('lost creation response retries the same provider request ID without another order', async () => {
   const f=fixture(); f.state.lostCreate=true; assert.equal((await f.create()).status,503);
   assert.equal((await f.create()).status,200); assert.equal(f.state.createPosts,2); assert.equal(f.state.creates,1);
+  assert.deepEqual(f.state.createRequests[0],f.state.createRequests[1]);
+  assert.equal(JSON.parse(f.state.createRequests[1].body).payment_source.paypal.experience_context.landing_page,'GUEST_CHECKOUT');
 });
 test('Formspree outage retains answers and blocks checkout until intake notification succeeds', async () => {
   const f=fixture(); f.state.formFailure=true; assert.equal((await f.create()).status,502); assert.ok(f.row().intake_json); assert.equal(f.state.creates,1);

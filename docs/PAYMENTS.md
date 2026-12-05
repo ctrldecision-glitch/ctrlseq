@@ -4,6 +4,31 @@ PayPal Checkout is the sole active provider. The existing button opens PayPal's 
 
 The API host is hardcoded to `https://api-m.sandbox.paypal.com`; approval redirects accept only `https://www.sandbox.paypal.com`. There is no live-mode environment switch. Live credentials cannot authenticate against the Sandbox API. Enabling live payments requires a separately authorized code change. No credentials, access tokens, card details or provider error bodies are logged or returned to the browser.
 
+## Guest debit and credit card checkout
+
+Order creation requests `payment_source.paypal.experience_context.landing_page = "GUEST_CHECKOUT"`, a supported value in PayPal's current Orders v2 specification. This asks the existing hosted PayPal checkout to present guest checkout where eligible. It is a preference, not a guarantee of card-first presentation or account-free payment for every buyer. PayPal may require login or account creation based on buyer location, cookies/history, credit assessment and other risk checks. Card authentication and billing details may still be required. CTRLSEQ does not collect card details.
+
+The merchant remains the configured Indian business and the deposit remains USD 124.50 for a USD 249.00 service. PayPal's India Help Center documents guest checkout and these account requirements. It does not confirm that this particular merchant account or every international buyer is eligible. Confirm the following using the **Sandbox Business merchant associated with this app**, not the Sandbox Personal buyer:
+
+1. Confirm the merchant email address. In the merchant's PayPal account, open **Account Settings → Website payments → Website preferences → Update**, then set **PayPal account optional → On** if available. PayPal's wording or menu location can vary by account. If this setting is absent or guest cards remain unavailable, ask PayPal Merchant Technical Support to confirm hosted guest-checkout eligibility for this Indian merchant receiving international USD service payments. The API cannot override a missing entitlement or a risk decision.
+2. Check the merchant's international receiving readiness. PayPal India lists identity/KYC confirmation, verified PAN, linked Indian bank account, purpose code and business information. The merchant reported business/bank verification complete; verify the remaining receiving settings in that account rather than assuming bank verification covers everything.
+3. Under **Account Settings → Payment preferences**, check how payments in currencies the account does not hold are handled. Confirm USD payments are accepted/converted as appropriate for the Indian account, rather than held for manual acceptance. The checkout must continue to require a completed capture; never treat a pending payment as paid. This does not promise USD settlement to an Indian bank account.
+4. After deploying this change, use a fresh private browser session on desktop/mobile, signed out of PayPal. Start a fresh Sandbox intake and check whether PayPal offers **Pay with Debit or Credit Card** or an equivalent guest flow. Use only PayPal's official Sandbox test card details with an international test buyer/billing country. Complete one eligible guest payment and verify the same CS ID, merchant, USD 124.50 completed capture, USD 124.50 balance and paid notification in PayPal/D1/Formspree. Also test cancellation and browser Back. Sandbox presentation is not evidence of live account eligibility; live remains disabled.
+
+The help article's `SOLUTIONTYPE=Sole` instruction belongs to the legacy `SetExpressCheckout` API, not Orders v2, so it is not sent here. No PayPal JavaScript SDK, `enable-funding` parameter, direct-card payment source, additional gateway, vaulting or automatic payment is introduced. `PAY_NOW`, `NO_SHIPPING`, exact merchant/amount checks, return/cancel URLs and idempotency keys are retained. Existing prepared provider orders are reused, not replaced to obtain a different presentation. Guest payments do not need a PayPal account ID or a matching intake/payment email to be verified.
+
+PayPal's current Expanded Checkout eligibility table lists 37 merchant countries and does **not** list India. Consequently, direct/embedded card fields are not substituted for this merchant's hosted Checkout. Any separate card product requires its own explicit regional eligibility and merchant approval; guest checkout support does not establish that eligibility.
+
+This preference adds no API request, database query, dependency, schema change or visible CTRLSEQ UI change. No new Cloudflare variable, binding, webhook event or webhook registration is needed. A Pages Functions deployment is required to send it; merchant dashboard settings are separate and are not changed by deploying code. Automated tests mock provider responses and cannot establish account-level guest availability or real card acceptance.
+
+Official sources checked for this change:
+
+- [PayPal India: guest checkout requirements and account-optional setting](https://www.paypal.com/in/cshelp/article/how-do-i-accept-cards-with-checkout-using-the-guest-checkout-option--help307).
+- [PayPal India: receiving payments and identity requirements](https://www.paypal.com/in/cshelp/article/how-do-i-receive-payments-through-paypal-help667).
+- [Orders v2 official specification, reviewed revision](https://github.com/paypal/paypal-rest-api-specifications/blob/90e8041ffe02d80c452d2b476bedd59a8d219bdc/openapi/checkout_orders_v2.json), schema `paypal_wallet_experience_context` and its `landing_page` enumeration.
+- [PayPal Expanded Checkout country eligibility](https://developer.paypal.com/expanded/eligibility).
+- [PayPal currency codes and Payment Receiving Preferences](https://developer.paypal.com/reference/currency-codes).
+
 ## Production configuration
 
 Cloudflare Pages project: `ctrlseq`. Production D1 binding: `DB`, database `ctrlseq-orders`, UUID `e6ddc947-6eca-4170-89cf-8832a3e511e4`. Keep preview deployments isolated with a separate database, Worker and Sandbox app. Production redirects are intentionally fixed to `https://ctrlseq.com/intake`; use a separate reviewed configuration for other domains.

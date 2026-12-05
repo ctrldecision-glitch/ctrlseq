@@ -533,6 +533,7 @@ async function create(context: Context, data: Record<string, any>, accessHash: s
               description: 'CTRLSEQ upfront payment', amount: { currency_code: currency, value: '124.50' },
               payee: { merchant_id: order.paypal_merchant_id } }],
             payment_source: { paypal: { experience_context: { brand_name: 'CTRLSEQ', shipping_preference: 'NO_SHIPPING',
+              landing_page: 'GUEST_CHECKOUT',
               user_action: 'PAY_NOW', return_url: 'https://ctrlseq.com/intake?paypal=return',
               cancel_url: 'https://ctrlseq.com/intake?paypal=cancel' } } },
           }) }, 'C-' + order.id);
