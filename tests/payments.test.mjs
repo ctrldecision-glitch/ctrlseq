@@ -28,10 +28,15 @@ function fixture() {
     let values = [];
     return {
       bind(...args) { values = args; return this; },
+      executeBatch() { return {results:sql.prepare(query).all(...values)}; },
       async first() { return sql.prepare(query).get(...values) || null; },
       async all() { return { results: sql.prepare(query).all(...values) }; },
       async run() { return { meta: { changes: Number(sql.prepare(query).run(...values).changes) } }; },
     };
+  }, async batch(statements) {
+    sql.exec('BEGIN IMMEDIATE');
+    try { const results=statements.map(stmt=>stmt.executeBatch()); sql.exec('COMMIT'); return results; }
+    catch(error) {sql.exec('ROLLBACK'); throw error;}
   } };
   const env = { DB, PAYPAL_CLIENT_ID: 'fixture-client-' + crypto.randomUUID(), PAYPAL_CLIENT_SECRET: 'fixture-secret',
     PAYPAL_WEBHOOK_ID: 'fixture-webhook-id', PAYPAL_MERCHANT_ID: merchantId };
@@ -766,8 +771,8 @@ test('Formspree and PayPal creation overlap, but redirect waits for durable inta
     return providerFetch(url,init);
   };
   let settled=false; const request=f.create().then(result=>{settled=true;return result;}); await notice;
-  for(let attempt=0;attempt<100 && !f.row()?.paypal_order_id;attempt++) await new Promise(resolve=>setTimeout(resolve,1));
-  assert.equal(f.state.creates,1); assert.equal(f.row().paypal_order_id,orderId);
+  for(let attempt=0;attempt<100 && f.state.creates===0;attempt++) await new Promise(resolve=>setTimeout(resolve,1));
+  assert.equal(f.state.creates,1); assert.equal(f.row().paypal_order_id,null);
   assert.equal(settled,false); assert.equal(f.row().formspree_status,'pending');
   release(); const result=await request; assert.equal(result.status,200); assert.equal(f.row().formspree_status,'sent');
 });
@@ -809,13 +814,56 @@ test('a provider 401 evicts the cached token without automatically retrying paym
 });
 
 test('a stale first-attempt snapshot cannot acquire a claim after another create attempt',async()=>{
-  const f=fixture(); const prepare=f.env.DB.prepare;
+  const f=fixture(); f.state.lostCreate=true; await f.create(); f.state.lostCreate=false;
+  const prepare=f.env.DB.prepare;
   f.env.DB.prepare=query=>{
     if(query.startsWith('UPDATE orders SET paypal_create_lease_until')) {
-      f.sql.prepare('UPDATE orders SET paypal_create_attempted_at=?').run(Date.now());
+      f.sql.prepare('UPDATE orders SET paypal_create_attempted_at=paypal_create_attempted_at+1').run();
     }
     return prepare(query);
   };
-  assert.equal((await f.create()).status,409); assert.equal(f.state.creates,0);
-  assert.equal(f.state.notifications.length,0);
+  assert.equal((await f.create()).status,409); assert.equal(f.state.creates,1);
+  assert.equal(f.state.notifications.length,1);
+});
+
+test('fresh checkout uses four D1 round trips including a transactional quota/claim batch',async()=>{
+  const f=fixture(); const result=await f.create();assert.equal(result.status,200);
+  assert.match(result.headers.get('server-timing'),/d1;dur=[^;]+;desc="4 calls"/);
+  assert.equal(f.row().status,'ready');assert.equal(f.row().formspree_status,'sent');
+  assert.equal(f.row().paypal_create_lease_token,null);assert.equal(f.row().formspree_lease_token,null);
+});
+test('a rejected global bucket rolls back compatible network/email writes and the order insert',async()=>{
+  const f=fixture();f.sql.prepare('INSERT INTO payment_rate_limits(key,window_start,count) VALUES(?,?,100)')
+    .run('new:global',Math.floor(Date.now()/3600000)*3600000);
+  const result=await f.create();assert.equal(result.status,429);assert.ok(Number(result.headers.get('retry-after'))>0);
+  assert.equal(f.row(),undefined);assert.equal(f.state.apiCalls.length,0);assert.equal(f.state.notifications.length,0);
+  assert.equal(f.sql.prepare("SELECT count(*) AS n FROM payment_rate_limits WHERE key LIKE 'new:%'").get().n,1);
+});
+test('a denied network cannot drain unrelated email or global quotas',async()=>{
+  const f=fixture();f.state.lostCreate=true;
+  for(let i=1;i<=5;i++)await f.call('create',{accessToken:rotatingToken(i),answers:newAnswers(i)});
+  const before=f.sql.prepare("SELECT * FROM payment_rate_limits WHERE key LIKE 'new:%' ORDER BY key").all();
+  assert.equal((await f.call('create',{accessToken:rotatingToken(6),answers:newAnswers(6)})).status,429);
+  assert.deepEqual(f.sql.prepare("SELECT * FROM payment_rate_limits WHERE key LIKE 'new:%' ORDER BY key").all(),before);
+});
+test('a batch failure rolls back quotas and both leases before any outbound side effects',async()=>{
+  const f=fixture();const batch=f.env.DB.batch;
+  f.env.DB.batch=async statements=>{
+    const last=statements[3];const original=last.executeBatch;
+    last.executeBatch=()=>{original();throw new Error('Injected failure after insert');};
+    return batch(statements);
+  };
+  assert.equal((await f.create()).status,503);assert.equal(f.row(),undefined);
+  assert.equal(f.sql.prepare("SELECT count(*) AS n FROM payment_rate_limits WHERE key LIKE 'new:%'").get().n,0);
+  assert.equal(f.state.apiCalls.length,0);assert.equal(f.state.notifications.length,0);
+});
+test('combined preparation finalization never acknowledges or releases newer claims',async()=>{
+  const f=fixture();const providerFetch=globalThis.fetch;
+  globalThis.fetch=async(url,init)=>{
+    if(url==='https://formspree.io/f/mljbqbjn')f.sql.prepare("UPDATE orders SET paypal_create_lease_token='new-provider',formspree_lease_token='new-intake'").run();
+    return providerFetch(url,init);
+  };
+  assert.equal((await f.create()).status,409);
+  assert.equal(f.row().paypal_create_lease_token,'new-provider');assert.equal(f.row().formspree_lease_token,'new-intake');
+  assert.equal(f.row().formspree_status,'pending');assert.equal(f.row().paypal_order_id,null);
 });

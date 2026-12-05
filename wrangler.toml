@@ -15,3 +15,7 @@ PAYPAL_MERCHANT_ID = "FESCZ97LPB4QE"
 # Merchant reconciled this Sandbox order: Attempted, USD 0 paid, one Failed
 # payment, no authorized/captured/pending payments. Historical D1 row is retained.
 PAYPAL_RECONCILED_LEGACY_ORDER = "CS-5d866eea0aa04a56ac8dbdf8ee2a7ced:order_U7XgAJxk9vcSJJ"
+
+# API Functions only (_routes.json); static assets remain globally served.
+[placement]
+mode = "smart"

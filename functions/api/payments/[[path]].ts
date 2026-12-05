@@ -1,11 +1,15 @@
+interface Result<T = unknown> {
+  results: T[];
+  meta?: { changes?: number; served_by_region?: string; served_by_primary?: boolean; timings?: { sql_duration_ms?: number } };
+}
 interface Statement {
   bind(...values: unknown[]): Statement;
   first<T>(): Promise<T | null>;
-  all<T>(): Promise<{ results: T[] }>;
+  all<T>(): Promise<Result<T>>;
   run(): Promise<{ meta: { changes: number } }>;
 }
 export interface Env {
-  DB: { prepare(sql: string): Statement };
+  DB: { prepare(sql: string): Statement; batch<T>(statements: Statement[]): Promise<Result<T>[]> };
   PAYPAL_CLIENT_ID: string;
   PAYPAL_CLIENT_SECRET: string;
   PAYPAL_MERCHANT_ID: string;
@@ -66,16 +70,35 @@ async function measured<T>(timings: Timings | undefined, name: string, work: () 
   }
 }
 function timedDatabase(db: Env['DB'], timings: Timings): Env['DB'] {
-  return { prepare(sql) {
-    let inner = db.prepare(sql);
-    const statement: Statement = {
-      bind(...values) { inner = inner.bind(...values); return statement; },
-      first<T>() { return measured(timings, 'd1', () => inner.first<T>()); },
-      all<T>() { return measured(timings, 'd1', () => inner.all<T>()); },
-      run() { return measured(timings, 'd1', () => inner.run()); },
-    };
-    return statement;
-  } };
+  const originals = new WeakMap<Statement, Statement>();
+  function metadata(result: Result) {
+    const meta = result.meta;
+    if (meta?.timings?.sql_duration_ms !== undefined) {
+      const metric = timings.d1_sql ||= {duration:0,count:0};
+      metric.duration += meta.timings.sql_duration_ms; metric.count++;
+    }
+    if (meta?.served_by_region && /^[A-Za-z0-9-]{1,16}$/.test(meta.served_by_region)) {
+      timings['d1_region_' + meta.served_by_region.toLowerCase()] = {duration:0,count:1};
+    }
+    if (meta?.served_by_primary === true) timings.d1_primary = {duration:0,count:1};
+  }
+  return {
+    prepare(sql) {
+      let inner = db.prepare(sql);
+      const statement: Statement = {
+        bind(...values) { inner=inner.bind(...values); originals.set(statement,inner); return statement; },
+        async first<T>() { const r=await measured(timings,'d1',()=>inner.all<T>()); metadata(r); return r.results[0] || null; },
+        async all<T>() { const r=await measured(timings,'d1',()=>inner.all<T>()); metadata(r); return r; },
+        async run() { return measured(timings,'d1',()=>inner.run()); },
+      };
+      originals.set(statement,inner); return statement;
+    },
+    async batch<T>(statements) {
+      const results=await measured(timings,'d1',()=>db.batch<T>(statements.map(s=>originals.get(s)||s)));
+      for (const r of results) metadata(r);
+      return results;
+    },
+  };
 }
 async function hash(value: string) {
   return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(value))),
@@ -300,6 +323,23 @@ function confirmation(order: Order) {
   return { orderId: order.id, status: 'paid', amount, currency, outstandingBalance: 12450 };
 }
 
+async function sendFormspree(order: Order, paid: boolean, timings?: Timings) {
+    const response = await measured(timings, 'formspree', () => fetch('https://formspree.io/f/mljbqbjn', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ ...JSON.parse(order.intake_json), ctrlseq_order_id: order.id,
+        notification_id: (paid ? 'paid:' : 'intake:') + order.id,
+        payment_status: paid ? 'paid' : 'pending', amount_due: paid ? '0.00' : '124.50', currency, total: '249.00',
+        amount_paid: paid ? '124.50' : '0.00', outstanding_balance: paid ? '124.50' : '249.00',
+        payment_provider: order.payment_provider || 'razorpay',
+        ...(previousOrderId(order) ? { previous_ctrlseq_order_id: previousOrderId(order) } : {}),
+        paypal_order_id: order.paypal_order_id, paypal_capture_id: order.paypal_capture_id,
+        paypal_merchant_id: order.paypal_merchant_id, paypal_environment: order.paypal_environment,
+        razorpay_order_id: order.razorpay_order_id, razorpay_payment_id: order.razorpay_payment_id }),
+      signal: AbortSignal.timeout(15000),
+    }));
+    if (!response.ok) throw new HttpError(502, 'Your answers are saved. Please retry to continue to payment.');
+ }
+
 // Claims and fenced acknowledgements coordinate webhooks, callbacks, and recovery.
 // Formspree delivery still has an unavoidable send/ack crash window.
 async function notifyFormspree(env: Pick<Env, 'DB'>, order: Order, paid = false, timings?: Timings) {
@@ -319,20 +359,7 @@ async function notifyFormspree(env: Pick<Env, 'DB'>, order: Order, paid = false,
     throw new HttpError(409, 'Your order is being prepared. Please retry shortly.');
   }
   try {
-    const response = await measured(timings, 'formspree', () => fetch('https://formspree.io/f/mljbqbjn', {
-      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ ...JSON.parse(claimed.intake_json), ctrlseq_order_id: claimed.id,
-        notification_id: (paid ? 'paid:' : 'intake:') + claimed.id,
-        payment_status: paid ? 'paid' : 'pending', amount_due: paid ? '0.00' : '124.50', currency, total: '249.00',
-        amount_paid: paid ? '124.50' : '0.00', outstanding_balance: paid ? '124.50' : '249.00',
-        payment_provider: claimed.payment_provider || 'razorpay',
-        ...(previousOrderId(claimed) ? { previous_ctrlseq_order_id: previousOrderId(claimed) } : {}),
-        paypal_order_id: claimed.paypal_order_id, paypal_capture_id: claimed.paypal_capture_id,
-        paypal_merchant_id: claimed.paypal_merchant_id, paypal_environment: claimed.paypal_environment,
-        razorpay_order_id: claimed.razorpay_order_id, razorpay_payment_id: claimed.razorpay_payment_id }),
-      signal: AbortSignal.timeout(15000),
-    }));
-    if (!response.ok) throw new HttpError(502, 'Your answers are saved. Please retry to continue to payment.');
+    await sendFormspree(claimed, paid, timings);
     await env.DB.prepare(`UPDATE orders SET ${statusColumn} = 'sent'
       WHERE id = ? AND ${tokenColumn} = ?`).bind(order.id, leaseToken).run();
   } finally {
@@ -424,6 +451,49 @@ async function attachCreatedOrder(env: Env, order: Order, remote: any) {
   if (saved?.paypal_order_id !== remote.id) throw new HttpError(409, 'Payment order requires merchant review.');
   return saved;
 }
+// D1 batch is a single transaction. Each denied bucket deliberately violates
+// the existing positive-count CHECK, rolling back every quota and the insert.
+// Never parallelize separate quota writes: a denied network must not drain global.
+async function prepareFresh(env: Env, id: string, accessHash: string, intake: string, email: string, network: string) {
+  const now=Date.now(), start=Math.floor(now/3600000)*3600000;
+  const emailKey=await hash(env.PAYPAL_CLIENT_SECRET+'|email|'+email.toLowerCase());
+  const limits=[['new:network:'+network,5],['new:email:'+emailKey,3],['new:global',100]] as const;
+  const statements=limits.map(([key,limit])=>env.DB.prepare(`INSERT INTO payment_rate_limits(key,window_start,count)
+    VALUES(?,?,1) ON CONFLICT(key) DO UPDATE SET
+    count=CASE WHEN window_start < excluded.window_start THEN 1 WHEN count < ? THEN count+1 ELSE 0 END,
+    window_start=MAX(window_start,excluded.window_start) RETURNING key`).bind(key,start,limit));
+  const providerToken=crypto.randomUUID(), intakeToken=crypto.randomUUID();
+  statements.push(env.DB.prepare(`INSERT INTO orders(id,access_hash,intake_json,intake_email,created_at,
+    payment_provider,paypal_environment,paypal_merchant_id,status,paypal_create_attempted_at,
+    paypal_create_lease_until,paypal_create_lease_token,formspree_lease_until,formspree_lease_token)
+    VALUES(?,?,?,?,?,'paypal','sandbox',?,'creating',?,?,?,?,?)
+    ON CONFLICT(access_hash) DO NOTHING RETURNING *`)
+    .bind(id,accessHash,intake,email,now,env.PAYPAL_MERCHANT_ID,now,now+120000,providerToken,now+120000,intakeToken));
+  try {
+    const result=await env.DB.batch<Order>(statements);
+    return {order:result[3].results[0] || null,providerToken,intakeToken};
+  } catch(error) {
+    if (/CHECK constraint failed: count > 0/.test(String(error))) {
+      throw new HttpError(429,'Too many order requests. Please retry later.',Math.max(1,Math.ceil((start+3600000-Date.now())/1000)));
+    }
+    throw error;
+  }
+}
+async function finishFresh(env: Env, order: Order, claim: {providerToken:string;intakeToken:string},
+  remote: any | null, notified: boolean) {
+  const approval=remote && !['COMPLETED','APPROVED'].includes(remote.status) ? approvalURL(remote) : null;
+  const saved=await env.DB.prepare(`UPDATE orders SET
+    paypal_order_id=COALESCE(?,paypal_order_id), paypal_approval_url=CASE WHEN ? IS NULL THEN paypal_approval_url ELSE ? END,
+    status=CASE WHEN status='paid' THEN status WHEN ? IS NOT NULL THEN 'ready' ELSE status END,
+    formspree_status=CASE WHEN ?=1 THEN 'sent' ELSE formspree_status END,
+    paypal_create_lease_until=0,paypal_create_lease_token=NULL,formspree_lease_until=0,formspree_lease_token=NULL
+    WHERE id=? AND paypal_create_lease_token=? AND formspree_lease_token=?
+    AND (? IS NULL OR paypal_order_id IS NULL OR paypal_order_id=?) RETURNING *`)
+    .bind(remote?.id||null,remote?.id||null,approval,remote?.id||null,notified?1:0,order.id,
+      claim.providerToken,claim.intakeToken,remote?.id||null,remote?.id||null).first<Order>();
+  if (!saved) throw new HttpError(409,'Your payment is being reconciled. Please retry shortly.');
+  return saved;
+}
 async function create(context: Context, data: Record<string, any>, accessHash: string, network: string, api: PayPalAPI) {
   const { env } = context;
   const answers = validateIntake(data.answers || {});
@@ -440,22 +510,18 @@ async function create(context: Context, data: Record<string, any>, accessHash: s
     targetHash = await paypalAccessHash(accessHash);
     existing = await env.DB.prepare('SELECT * FROM orders WHERE access_hash = ?').bind(targetHash).first<Order>();
   }
+  let initial: {providerToken:string;intakeToken:string} | undefined;
   if (!existing) {
-    await consumeLimit(env, 'new:network:' + network, 3600000, 5);
-    const emailKey = await hash(env.PAYPAL_CLIENT_SECRET + '|email|' + answers.email.toLowerCase());
-    await consumeLimit(env, 'new:email:' + emailKey, 3600000, 3);
-    await consumeLimit(env, 'new:global', 3600000, 100);
-    existing = await env.DB.prepare(`INSERT INTO orders (id, access_hash, intake_json, intake_email, created_at,
-      payment_provider, paypal_environment, paypal_merchant_id)
-      VALUES (?, ?, ?, ?, ?, 'paypal', 'sandbox', ?) ON CONFLICT(access_hash) DO NOTHING RETURNING *`)
-      .bind(targetId, targetHash, intake, answers.email, Date.now(), env.PAYPAL_MERCHANT_ID).first<Order>();
+    const prepared=await prepareFresh(env,targetId,targetHash,intake,answers.email,network);
+    existing=prepared.order;
+    if (existing) initial=prepared;
   }
   let order = existing || (await findOrder(env, accessHash))!;
   if (order.intake_json !== intake) throw new HttpError(409, 'This order already has saved answers. Restore them before retrying.');
   if (await reconcile(env, order, api)) return paidResponse(context, (await findOrder(env, accessHash))!);
   if (!order.paypal_order_id) {
-    const freshCreate = order.paypal_create_attempted_at === 0;
-    const release = await claimProvider(env, order, 'create');
+    const freshCreate = !!initial || order.paypal_create_attempted_at === 0;
+    const release = initial ? async () => {} : await claimProvider(env, order, 'create');
     let canRedirect = false;
     try {
       // Intake is already durable. These independent operations can overlap,
@@ -478,15 +544,20 @@ async function create(context: Context, data: Record<string, any>, accessHash: s
             unit.reference_id !== undefined && unit.custom_id !== undefined && unit.invoice_id !== undefined &&
             unit.payee?.merchant_id !== undefined && remote.status !== undefined && Array.isArray(remote.links);
           const canonical = freshCreate && complete ? remote : await api('/v2/checkout/orders/' + encodeURIComponent(remote.id));
-          const saved = await attachCreatedOrder(env, order, canonical);
-          return { saved, unapproved: ['CREATED', 'PAYER_ACTION_REQUIRED', 'SAVED'].includes(canonical.status) &&
+          checkProviderOrder({...order,paypal_order_id:canonical.id},canonical,env);
+          if (!['COMPLETED','APPROVED'].includes(canonical.status)) approvalURL(canonical);
+          const saved = initial ? order : await attachCreatedOrder(env, order, canonical);
+          return { saved, canonical, unapproved: ['CREATED', 'PAYER_ACTION_REQUIRED', 'SAVED'].includes(canonical.status) &&
             !canonical.purchase_units[0].payments?.captures?.length };
         })(),
-        notifyFormspree(env, order, false, context.timings),
+        initial ? sendFormspree(order,false,context.timings) : notifyFormspree(env, order, false, context.timings),
       ]);
+      if (initial) {
+        order=await finishFresh(env,order,initial,created.status==='fulfilled'?created.value.canonical:null,notified.status==='fulfilled');
+      }
       if (created.status === 'rejected') throw created.reason;
       if (notified.status === 'rejected') throw notified.reason;
-      order = created.value.saved;
+      if (!initial) order = created.value.saved;
       canRedirect = created.value.unapproved && order.status !== 'paid';
     } finally { await release(); }
     if (!canRedirect && await reconcile(env, order, api)) return paidResponse(context, (await findOrder(env, accessHash))!);
@@ -603,6 +674,8 @@ export async function onRequest(context: Context) {
   const env = { ...context.env, ...(context.env.DB ? { DB: timedDatabase(context.env.DB, timings) } : {}) };
   const response = await handleRequest({ request: context.request, env, timings,
     waitUntil: context.waitUntil ? work => context.waitUntil!(work) : undefined });
+  const colo=(context.request as Request & {cf?:{colo?:string}}).cf?.colo;
+  if (colo && /^[A-Z]{3}$/.test(colo)) timings['ingress_'+colo.toLowerCase()]={duration:0,count:1};
   const metrics = Object.entries(timings).map(([name, metric]) =>
     `${name};dur=${metric.duration.toFixed(1)};desc="${metric.count} calls"`);
   metrics.push(`checkout;dur=${(performance.now() - start).toFixed(1)}`);

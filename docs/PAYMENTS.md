@@ -208,6 +208,27 @@ D1 capability lookup selects the active provider-scoped row and legacy fallback 
 
 For production timing, use a clearly marked Sandbox intake only with permission to create the test record and send the normal Formspree notification. Measure the actual button click to the browser's outgoing Sandbox PayPal navigation, and stop before approval. Record fresh-order and same-order retry results separately; do not mistake mocked timings for production measurements or the redirect for PayPal page completion. Avoid repeatedly creating new orders to benchmark; normal creation quotas still apply.
 
+## D1 checkout critical path and placement
+
+A normal fresh checkout now uses four D1 network round trips (seven SQL statements):
+
+1. Atomically enforce the create-request network limit.
+2. Find the current order or historical fallback in one indexed lookup.
+3. Execute one D1 transaction containing the three new-order quota reservations and the intake insert with both preparation leases already claimed.
+4. After independent PayPal/Formspree work finishes, one fenced update saves the provider association, acknowledges successful intake delivery and releases both owned leases.
+
+The quota batch intentionally rejects an exhausted bucket using the existing `payment_rate_limits.count > 0` CHECK constraint. Cloudflare D1 rolls the entire batch back on that constraint failure. The API maps only that known failure to HTTP 429 with Retry-After; other database failures remain closed. A denied network/email bucket cannot drain the global bucket, and no order or external operation is created after a denied batch. Existing-order retries retain their original leases, CAS guards and idempotency horizon. The schema and quota values have not changed.
+
+The final update checks both private lease tokens. It cannot acknowledge or release a newer sender's claim, overwrite a captured order's paid status, or associate a conflicting provider ID. Successful Formspree delivery is still required before redirect. A failed provider response or notification leaves the intake, attempt timestamp and recoverable state durable. As before, a send accepted immediately before a lost database acknowledgment may cause a duplicate external message; deduplicate fulfillment by notification ID.
+
+`wrangler.toml` enables `placement.mode = "smart"` for Pages Functions. `_routes.json` includes only `/api/payments/*`, so static pages/assets remain globally served. This asks Cloudflare to run the API near its backend infrastructure; it does not move or recreate D1. Placement learns from traffic and may need approximately 20–30 Function requests and several minutes to take effect. Unknown-capability status probes can supply this traffic without creating orders or calling payment providers.
+
+Server-Timing now includes D1's reported SQL duration, served database region and primary-instance indication when available. `ingress_*` labels identify the incoming edge, not necessarily the execution location. Cloudflare's `cf-placement` response header identifies actual placement. Compare SQL execution time with D1 wall time to identify network/cross-region overhead. No credentials, customer answers or private record identifiers are emitted. Database metadata is evidence of the serving region; it is not an invented location hint.
+
+The target is under 1.5 seconds for typical fresh API requests, not a guarantee that external services finish within that time. Slow PayPal Sandbox or Formspree responses remain in the totals and must not be discarded. Sampling must respect all existing creation quotas; use multiple fresh samples, label the ingress/placement, and do not confuse same-order retries with fresh orders. A different client region needs its own validation.
+
+Official Cloudflare references: [D1 batch transactions](https://developers.cloudflare.com/d1/worker-api/d1-database/#batch), [D1 result metadata](https://developers.cloudflare.com/d1/worker-api/return-object/), [Pages Smart Placement](https://developers.cloudflare.com/pages/functions/smart-placement/), [placement diagnostics](https://developers.cloudflare.com/workers/configuration/placement/). The official Cloudflare documentation source on GitHub was consulted because direct documentation requests were blocked by this environment.
+
 ## Automated verification and limits
 
 Requires Node 24, project dependencies and Chromium. The backend suite applies all three real migrations to SQLite and mocks only external HTTP services. It covers amount/currency/merchant/ownership validation, capability/origin enforcement, signature verification failure, pending/failed captures, duplicate and reordered events, request-id replay, idempotency expiry, historical migration preservation, concurrent leases, rate-limit bypass attempts and notification recovery/fencing. Browser tests mock hosted Sandbox approval and API responses, cover 320/390/768/1440px, and exercise cancellation, failure, saved answers, pending capture, return and reconnect. Isolated Chromium profiles use `--no-sandbox` only for this trusted Cloud test container; no TLS trust changes or certificate bypasses are used.
