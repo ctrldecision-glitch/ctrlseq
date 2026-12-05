@@ -45,9 +45,22 @@ export async function pay(session: PaymentSession) {
       url.port || !['/checkoutnow', '/webapps/hermes'].includes(url.pathname) || url.searchParams.get('token') !== session.paypalOrderId) {
     throw new Error('Checkout could not be verified. Your answers are saved. Please retry.');
   }
-  window.location.assign(url.href);
-  // Keep the existing button busy until the browser leaves for hosted Checkout.
-  return new Promise<never>(() => {});
+  // Navigate this tab and retain Back history. A cached page can keep this
+  // promise and its Web Lock alive, so settle it when Back restores the page.
+  return new Promise<never>((_, reject) => {
+    const restoreCheckout = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      window.removeEventListener('pageshow', restoreCheckout);
+      reject(new Error('Checkout closed. Your answers are saved. Please retry when ready.'));
+    };
+    window.addEventListener('pageshow', restoreCheckout);
+    try {
+      window.location.assign(url.href);
+    } catch (error) {
+      window.removeEventListener('pageshow', restoreCheckout);
+      reject(error);
+    }
+  });
 }
 export function paypalReturn() {
   const url = new URL(window.location.href);

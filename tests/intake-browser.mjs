@@ -62,6 +62,14 @@ try {
   await call('Page.enable');
   await call('Runtime.enable');
   await call('Network.enable');
+  const pageTargets = async () => (await (await fetch('http://127.0.0.1:' + port + '/json/list')).json())
+    .filter(target => target.type === 'page').map(target => target.id).sort();
+  const initialPages = await pageTargets();
+  const popupRequests = [];
+  ws.addEventListener('message', ({data}) => {
+    const msg = JSON.parse(data);
+    if (msg.method === 'Page.windowOpen') popupRequests.push(msg.params.url);
+  });
 
   await call('Network.setBlockedURLs', { urls: ['*://formspree.io/*', '*://fonts.gstatic.com/*', '*://checkout.razorpay.com/*'] });
   await call('Page.addScriptToEvaluateOnNewDocument', { source: `
@@ -75,6 +83,8 @@ try {
       const fixtureOrderId = localStorage.getItem('fixtureOrderId') || 'CS-fixture';
       const mode = localStorage.getItem('fixtureMode') || 'cancel';
       if (String(url).endsWith('/create')) {
+        localStorage.setItem('fixtureCreateCalls', String(Number(localStorage.getItem('fixtureCreateCalls') || 0) + 1));
+        localStorage.setItem('fixtureLastCreate', JSON.stringify(data));
         if (window.holdCreate) return new Promise(resolve => {window.releaseCreate = () => resolve(Response.json({error:'Interrupted test request'}, {status:502}));});
         if (mode === 'failure') return Promise.resolve(Response.json({error:'Payment service is unavailable. Your answers are saved. Please retry.'}, {status:502}));
         return Promise.resolve(Response.json({orderId:fixtureOrderId, status:paid?'paid':'ready', paypalOrderId:'PAYPALORDER0000001',
@@ -96,7 +106,9 @@ try {
   await call('Fetch.enable', { patterns: [{urlPattern:'https://www.sandbox.paypal.com/*', requestStage:'Request'}] });
   async function fulfillCheckout(requestId, action) {
     const target=origin+'/intake?paypal='+action+'&token=PAYPALORDER0000001&PayerID=FIXTURE';
-    const html='<!doctype html><title>Mock Sandbox approval</title><script>location.replace('+JSON.stringify(target)+')</script>';
+    const html=action === 'hold'
+      ? '<!doctype html><title>Mock Sandbox approval</title><button id="approve">Mock approval ready</button>'
+      : '<!doctype html><title>Mock Sandbox approval</title><script>location.replace('+JSON.stringify(target)+')</script>';
     await call('Fetch.fulfillRequest',{requestId,responseCode:200,
       responseHeaders:[{name:'Content-Type',value:'text/html'}],body:Buffer.from(html).toString('base64')});
   }
@@ -212,6 +224,62 @@ try {
     assert.equal(await evaluate('typeof window.Razorpay'), 'undefined');
     console.log(name+' passed saved Razorpay session handoff, preserved answers/capability, cancellation, retry and verified PayPal successor');
   }
+  for (const [name,width,height] of [['desktop',1440,1000],['tablet',768,1024],['mobile',390,844],['small-mobile',320,740]]) {
+    await call('Emulation.setDeviceMetricsOverride', {width,height,deviceScaleFactor:1,mobile:width<768});
+    await call('Page.navigate',{url:origin+'/intake'});
+    await eventually(()=>evaluate('!!document.querySelector("#email")').catch(()=>false),'same-tab intake');
+    await evaluate('localStorage.clear(); true');
+    await call('Page.reload');
+    await eventually(()=>evaluate('!!document.querySelector("#email")').catch(()=>false),'fresh same-tab intake');
+    await evaluate(`
+      document.querySelector('summary').click();
+      const answers = {url:'https://example.com/',buyer:'Preserved audience',action:'Book a call',
+        waiting:'Preserved cost',objections:'Preserved objection',restrictions:'Preserved restriction',email:'intake@example.com'};
+      for (const [id,value] of Object.entries(answers)) document.getElementById(id).value=value;
+      document.querySelector('#buyer').dispatchEvent(new Event('input',{bubbles:true})); true;
+    `);
+    const draft=await evaluate('JSON.parse(localStorage.getItem("ctrlseq-intake-payment-v1"))');
+    checkoutAction='hold';
+    await evaluate('document.querySelector("button").click(); true');
+    await eventually(()=>evaluate('location.href === "https://www.sandbox.paypal.com/checkoutnow?token=PAYPALORDER0000001" && !!document.querySelector("#approve")').catch(()=>false),'interactive approval in original tab');
+    assert.deepEqual(await pageTargets(),initialPages,'PayPal must use the original tab');
+    const history=await call('Page.getNavigationHistory');
+    const intake=history.entries.slice(0,history.currentIndex).reverse().find(entry=>entry.url===origin+'/intake');
+    assert.ok(intake,'Intake must remain in browser Back history');
+    await call('Page.navigateToHistoryEntry',{entryId:intake.id});
+    await eventually(()=>evaluate('location.pathname === "/intake" && !!document.querySelector("#email") && !document.querySelector("button").disabled').catch(()=>false),'real browser Back restores usable intake');
+    const saved=await evaluate('JSON.parse(localStorage.getItem("ctrlseq-intake-payment-v1"))');
+    assert.deepEqual(saved.answers,draft.answers,'Back must preserve every intake answer');
+    assert.equal(saved.accessToken,draft.accessToken);
+    assert.equal(saved.orderId,'CS-fixture');
+    assert.equal(saved.paypalOrderId,'PAYPALORDER0000001');
+    assert.equal(saved.submitted,true);
+    assert.equal(await evaluate('localStorage.getItem("fixtureCreateCalls")'),'1','Back must not create an order');
+    assert.equal(await evaluate('document.querySelector("#buyer").value'),'Preserved audience');
+    assert.equal(await evaluate('document.querySelector("#buyer").readOnly'),true);
+    assert.equal(await evaluate('document.querySelector("[role=status]") === null'),true,'Navigation is never payment proof');
+    checkoutAction='cancel';
+    await evaluate('document.querySelector("button").click(); true');
+    await eventually(()=>evaluate('document.querySelector("[role=alert]")?.textContent.includes("Checkout closed")').catch(()=>false),'cancellation after Back');
+    assert.equal(await evaluate('localStorage.getItem("fixtureCreateCalls")'),'2');
+    const retry=await evaluate('JSON.parse(localStorage.getItem("fixtureLastCreate"))');
+    assert.equal(retry.orderId,saved.orderId);
+    assert.equal(retry.accessToken,saved.accessToken);
+    assert.deepEqual(retry.answers,saved.answers);
+    assert.deepEqual(await evaluate('JSON.parse(localStorage.getItem("ctrlseq-intake-payment-v1"))'),saved);
+    assert.deepEqual(await pageTargets(),initialPages);
+    checkoutAction='return';
+    await evaluate("localStorage.setItem('fixtureMode','success'); document.querySelector('button').click(); true");
+    await eventually(()=>evaluate('document.querySelector("[role=status]")?.textContent.includes("Payment received. Order CS-fixture")').catch(()=>false),'verified return after Back and cancellation');
+    const capture=await evaluate('window.apiRequests.find(request=>request.url.endsWith("/capture"))');
+    assert.equal(capture.data.orderId,saved.orderId);
+    assert.equal(capture.data.accessToken,saved.accessToken);
+    assert.equal(capture.data.paypalOrderId,saved.paypalOrderId);
+    assert.equal(await evaluate('location.search'),'');
+    assert.deepEqual(await pageTargets(),initialPages);
+    console.log(name+' passed same-tab approval, actual browser Back, saved answers/order, cancellation, retry and verified return');
+  }
+  assert.deepEqual(popupRequests,[],'Checkout must never request a popup or another tab');
   assert.deepEqual(exceptions, [], 'Unexpected browser runtime exceptions');
 } finally {
   ws?.close();
