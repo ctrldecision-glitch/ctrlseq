@@ -1,1 +1,2 @@
-/* /index.html 200
+# Cloudflare Pages' native SPA fallback serves application routes.
+# Leave static files and route-specific response headers untouched.
