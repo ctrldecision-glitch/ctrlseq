@@ -19,13 +19,13 @@ const escape = value => value.replaceAll('&', '&amp;').replaceAll('"', '&quot;')
 const meta = (attribute, name, content) => `<meta ${attribute}="${name}" content="${escape(content)}" />`;
 const metadata = [
   `<title>${escape(title)}</title>`,
-  meta('name', 'description', title),
+  meta('name', 'description', headline),
   `<link rel="canonical" href="${homepage}" />`,
   ...Object.entries({
-    type:'website',site_name:'CTRLSEQ',url:homepage,title,description,
+    type:'website',site_name:'CTRLSEQ',url:homepage,title:headline,description,
     image,'image:secure_url':image,'image:type':'image/png','image:width':'1200','image:height':'630','image:alt':alt,
   }).map(([name,content]) => meta('property','og:'+name,content)),
-  ...Object.entries({card:'summary_large_image',url:homepage,title,description,image,'image:alt':alt})
+  ...Object.entries({card:'summary_large_image',url:homepage,title:headline,description,image,'image:alt':alt})
     .map(([name,content]) => meta('name','twitter:'+name,content)),
 ].join('\n    ');
 const updated = original.replace(originalTitle, metadata);
