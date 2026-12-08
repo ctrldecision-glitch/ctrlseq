@@ -11,6 +11,7 @@ assert.ok(!/rel="canonical"|property="og:|name="twitter:/.test(original), 'Intak
 
 const headline = 'Your booking page rewritten in the order a $1,000–$3,000 buyer needs to decide.';
 const title = headline + ' | CTRLSEQ';
+const socialTitle = 'CTRLSEQ | Decision Architecture';
 const description = headline;
 const homepage = 'https://ctrlseq.com/';
 const image = homepage + 'images/ctrlseq-social-cover.png';
@@ -22,10 +23,10 @@ const metadata = [
   meta('name', 'description', headline),
   `<link rel="canonical" href="${homepage}" />`,
   ...Object.entries({
-    type:'website',site_name:'CTRLSEQ',url:homepage,title:headline,description,
+    type:'website',site_name:'CTRLSEQ',url:homepage,title:socialTitle,description,
     image,'image:secure_url':image,'image:type':'image/png','image:width':'1200','image:height':'630','image:alt':alt,
   }).map(([name,content]) => meta('property','og:'+name,content)),
-  ...Object.entries({card:'summary_large_image',url:homepage,title:headline,description,image,'image:alt':alt})
+  ...Object.entries({card:'summary_large_image',url:homepage,title:socialTitle,description,image,'image:alt':alt})
     .map(([name,content]) => meta('name','twitter:'+name,content)),
 ].join('\n    ');
 const updated = original.replace(originalTitle, metadata);

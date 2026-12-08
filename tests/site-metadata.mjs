@@ -7,6 +7,7 @@ const origin = process.argv[2] || 'http://127.0.0.1:4360';
 const production = 'https://ctrlseq.com';
 const headline = 'Your booking page rewritten in the order a $1,000–$3,000 buyer needs to decide.';
 const title = headline + ' | CTRLSEQ';
+const socialTitle = 'CTRLSEQ | Decision Architecture';
 const description = headline;
 const imageURL = production + '/images/ctrlseq-social-cover.png';
 async function get(path, userAgent = 'Mozilla/5.0 CTRLSEQ-Metadata-Verification') {
@@ -36,7 +37,7 @@ assert.equal(home.title,title);
 assert.equal(home.metadata.get('description'),headline);
 assert.equal(home.metadata.get('canonical'),production+'/');
 for (const prefix of ['og','twitter']) {
-  assert.equal(home.metadata.get(prefix+':title'),headline);
+  assert.equal(home.metadata.get(prefix+':title'),socialTitle);
   assert.equal(home.metadata.get(prefix+':description'),description);
   assert.equal(home.metadata.get(prefix+':url'),production+'/');
   assert.equal(home.metadata.get(prefix+':image'),imageURL);
