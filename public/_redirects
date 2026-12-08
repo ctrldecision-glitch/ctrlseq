@@ -1,2 +1,4 @@
 # Cloudflare Pages' native SPA fallback serves application routes.
 # Leave static files and route-specific response headers untouched.
+# Serve the original intake shell, including payment return/cancel query strings.
+/intake/* /intake 200
