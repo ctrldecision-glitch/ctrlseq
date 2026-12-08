@@ -1,2 +1,4 @@
 # Cloudflare Pages' native SPA fallback serves application routes.
 # Leave static files and route-specific response headers untouched.
+# Keep homepage metadata out of intake and preserve callback paths/queries.
+/intake/* /intake 200
