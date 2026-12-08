@@ -11,7 +11,7 @@ assert.ok(!/rel="canonical"|property="og:|name="twitter:/.test(original), 'Intak
 
 const headline = 'Your booking page rewritten in the order a $1,000–$3,000 buyer needs to decide.';
 const title = headline + ' | CTRLSEQ';
-const description = headline + ' For coaches and consultants with a live booking or application page.';
+const description = headline;
 const homepage = 'https://ctrlseq.com/';
 const image = homepage + 'images/ctrlseq-social-cover.png';
 const alt = 'Someone is on your offer page right now. They read the headline. They scroll past the proof. They reach the price. They close the tab.';
