@@ -33,7 +33,7 @@ assert.equal(homepage.headers.get('x-robots-tag'),null);
 const html = await homepage.text();
 const home = head(html);
 assert.equal(home.title,title);
-assert.equal(home.metadata.get('description'),description);
+assert.equal(home.metadata.get('description'),title);
 assert.equal(home.metadata.get('canonical'),production+'/');
 for (const prefix of ['og','twitter']) {
   assert.equal(home.metadata.get(prefix+':title'),title);

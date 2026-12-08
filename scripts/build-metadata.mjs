@@ -19,7 +19,7 @@ const escape = value => value.replaceAll('&', '&amp;').replaceAll('"', '&quot;')
 const meta = (attribute, name, content) => `<meta ${attribute}="${name}" content="${escape(content)}" />`;
 const metadata = [
   `<title>${escape(title)}</title>`,
-  meta('name', 'description', description),
+  meta('name', 'description', title),
   `<link rel="canonical" href="${homepage}" />`,
   ...Object.entries({
     type:'website',site_name:'CTRLSEQ',url:homepage,title,description,
