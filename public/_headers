@@ -3,6 +3,3 @@
 
 /intake/*
   X-Robots-Tag: noindex, follow
-
-/intake.html
-  X-Robots-Tag: noindex, follow
