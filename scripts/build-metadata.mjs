@@ -14,7 +14,7 @@ const title = headline + ' | CTRLSEQ';
 const socialTitle = 'CTRLSEQ | Decision Architecture';
 const description = headline;
 const homepage = 'https://ctrlseq.com/';
-const image = homepage + 'images/ctrlseq-social-cover.png';
+const image = homepage + 'images/ctrlseq-social-cover-v2.png';
 const alt = 'Someone is on your offer page right now. They read the headline. They scroll past the proof. They reach the price. They close the tab.';
 const escape = value => value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 const meta = (attribute, name, content) => `<meta ${attribute}="${name}" content="${escape(content)}" />`;
@@ -33,7 +33,7 @@ const updated = original.replace(originalTitle, metadata);
 assert.equal(updated.match(/<body[\s\S]*$/)[0], original.match(/<body[\s\S]*$/)[0], 'Visible document must remain unchanged');
 assert.deepEqual([...updated.matchAll(/<script\b[^>]*>/g)].map(m=>m[0]), [...original.matchAll(/<script\b[^>]*>/g)].map(m=>m[0]), 'Script loading must remain unchanged');
 
-const cover = await readFile(new URL('../dist/images/ctrlseq-social-cover.png', import.meta.url));
+const cover = await readFile(new URL('../dist/images/ctrlseq-social-cover-v2.png', import.meta.url));
 assert.equal(cover.subarray(0,8).toString('hex'), '89504e470d0a1a0a');
 assert.equal(cover.readUInt32BE(16), 1200);
 assert.equal(cover.readUInt32BE(20), 630);

@@ -9,7 +9,7 @@ const headline = 'Your booking page rewritten in the order a $1,000–$3,000 buy
 const title = headline + ' | CTRLSEQ';
 const socialTitle = 'CTRLSEQ | Decision Architecture';
 const description = headline;
-const imageURL = production + '/images/ctrlseq-social-cover.png';
+const imageURL = production + '/images/ctrlseq-social-cover-v2.png';
 async function get(path, userAgent = 'Mozilla/5.0 CTRLSEQ-Metadata-Verification') {
   const response = await fetch(origin + path, {headers:{'User-Agent':userAgent,'Cache-Control':'no-cache'}});
   assert.equal(response.status,200,path);
@@ -66,17 +66,17 @@ for (const path of ['/intake','/intake/','/intake///',
   assert.ok(![...data.metadata.keys()].some(k=>k.startsWith('og:')||k.startsWith('twitter:')),path);
   assert.equal(intake.match(/src="([^\"]+\.js)"/)?.[1],script,'Intake must use the same React bundle');
 }
-const image = await get('/images/ctrlseq-social-cover.png');
+const image = await get('/images/ctrlseq-social-cover-v2.png');
 assert.match(image.headers.get('content-type'),/^image\/png/);
 const bytes = Buffer.from(await image.arrayBuffer());
 assert.equal(bytes.subarray(0,8).toString('hex'),'89504e470d0a1a0a');
 assert.equal(bytes.readUInt32BE(16),1200);
 assert.equal(bytes.readUInt32BE(20),630);
-assert.deepEqual(bytes,await readFile(new URL('../public/images/ctrlseq-social-cover.png',import.meta.url)));
+assert.deepEqual(bytes,await readFile(new URL('../public/images/ctrlseq-social-cover-v2.png',import.meta.url)));
 for (const agent of ['facebookexternalhit/1.1','Twitterbot/1.0','LinkedInBot/1.0']) {
   const response = await get('/',agent);
   assert.equal(head(await response.text()).metadata.get('og:image'),imageURL);
-  const cover = await get('/images/ctrlseq-social-cover.png',agent);
+  const cover = await get('/images/ctrlseq-social-cover-v2.png',agent);
   assert.match(cover.headers.get('content-type'),/^image\/png/);
 }
 console.log('PASS: initial homepage metadata, isolated intake/callback metadata, noindex, shared React bundle, 1200×630 PNG and social-crawler user-agent requests.');
