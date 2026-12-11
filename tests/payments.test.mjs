@@ -8,6 +8,9 @@ import ts from 'typescript';
 const source = readFileSync(new URL('../functions/api/payments/[[path]].ts', import.meta.url), 'utf8');
 const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText;
 const { onRequest, recoverPaidNotifications } = await import('data:text/javascript;base64,' + Buffer.from(compiled).toString('base64'));
+const clientCompiled = ts.transpileModule(readFileSync(new URL('../src/payments.ts', import.meta.url), 'utf8'),
+  { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText;
+const { paymentRequest } = await import('data:text/javascript;base64,' + Buffer.from(clientCompiled).toString('base64'));
 const migration = readFileSync(new URL('../migrations/0001_orders.sql', import.meta.url), 'utf8');
 const nativeFetch = globalThis.fetch;
 const token = 'a'.repeat(64);
@@ -910,4 +913,56 @@ test('combined preparation finalization never acknowledges or releases newer cla
   assert.equal((await f.create()).status,409);
   assert.equal(f.row().paypal_create_lease_token,'new-provider');assert.equal(f.row().formspree_lease_token,'new-intake');
   assert.equal(f.row().formspree_status,'pending');assert.equal(f.row().paypal_order_id,null);
+});
+
+test('HTML replacing a completed create reply retries the same order and sends one intake notification', async () => {
+  const f = fixture(), providerFetch = globalThis.fetch;
+  let replace = true;
+  globalThis.fetch = async (url, init) => {
+    if (!String(url).startsWith('/api/payments/')) return providerFetch(url, init);
+    const response = await onRequest({ env: f.env, request: new Request('https://ctrlseq.com' + url,
+      { ...init, headers: { ...init.headers, Origin: 'https://ctrlseq.com', 'CF-Connecting-IP': '203.0.113.10' } }) });
+    if (replace) { replace = false; return new Response('<!DOCTYPE html>', { status: 502, headers: { 'Content-Type': 'text/html' } }); }
+    return response;
+  };
+  const session = { accessToken: token, submitted: true, answers };
+  await assert.rejects(paymentRequest('create', session, { answers }), error => error.status === 503);
+  const original = f.row();
+  const retry = await paymentRequest('create', session, { answers });
+  assert.equal(retry.orderId, original.id); assert.equal(retry.paypalOrderId, original.paypal_order_id);
+  assert.equal(f.state.creates, 1); assert.equal(f.state.captures, 0); assert.equal(f.state.notifications.length, 1);
+  assert.equal(f.sql.prepare('SELECT count(*) AS n FROM orders').get().n, 1);
+});
+test('HTML replacing a verified capture reply retries without another capture or paid notification', async () => {
+  const f = fixture(); await f.create();
+  f.remote.status = 'APPROVED';
+  const providerFetch = globalThis.fetch;
+  let replace = true;
+  globalThis.fetch = async (url, init) => {
+    if (!String(url).startsWith('/api/payments/')) return providerFetch(url, init);
+    const response = await onRequest({ env: f.env, request: new Request('https://ctrlseq.com' + url,
+      { ...init, headers: { ...init.headers, Origin: 'https://ctrlseq.com', 'CF-Connecting-IP': '203.0.113.10' } }) });
+    if (replace) { replace = false; return new Response('<!DOCTYPE html>', { status: 522, headers: { 'Content-Type': 'text/html' } }); }
+    return response;
+  };
+  const session = { accessToken: token, orderId: f.row().id, submitted: true, answers };
+  await assert.rejects(paymentRequest('capture', session, { paypalOrderId: orderId }), error => error.status === 503);
+  const paidAt = f.row().paid_at;
+  const retry = await paymentRequest('capture', session, { paypalOrderId: orderId });
+  assert.equal(retry.status, 'paid'); assert.equal(f.row().paid_at, paidAt);
+  assert.equal(f.state.captures, 1); assert.equal(f.state.notifications.filter(n => n.payment_status === 'paid').length, 1);
+});
+test('outer API setup errors return private no-store JSON and sanitized correlation logs', async () => {
+  const entries = [], originalError = console.error;
+  console.error = entry => entries.push(JSON.parse(entry));
+  try {
+    const response = await onRequest({ env: { get DB() { throw new Error('secret-customer-data'); } },
+      request: new Request('https://ctrlseq.com/api/payments/create?secret=not-logged',
+        { headers: { 'cf-ray': '0123456789abcdef-MSP' } }) });
+    assert.equal(response.status, 503); assert.match(response.headers.get('content-type'), /^application\/json/);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.match((await response.json()).error, /answers are saved.*retry/);
+    assert.deepEqual(entries, [{ event: 'payment_api_failure', status: 503, route: '/api/payments/create',
+      ray: '0123456789abcdef-MSP', kind: 'backend_error' }]);
+  } finally { console.error = originalError; }
 });

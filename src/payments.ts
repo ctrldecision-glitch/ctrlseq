@@ -19,16 +19,37 @@ export function readSession(): PaymentSession {
 export function saveSession(session: PaymentSession) {
   localStorage.setItem(storageKey, JSON.stringify(session));
 }
+function unavailablePayment() {
+  return Object.assign(new Error('Payment service is temporarily unavailable. Your answers are saved. Please retry.'),
+    { status: 503 });
+}
 export async function paymentRequest(path: string, session: PaymentSession, extra = {}) {
-  const response = await fetch('/api/payments/' + path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ accessToken: session.accessToken, orderId: session.orderId, ...extra }),
-    signal: AbortSignal.timeout(20000),
-  });
-  const data = await response.json();
+  let response: Response;
+  let data;
+  try {
+    response = await fetch('/api/payments/' + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ accessToken: session.accessToken, orderId: session.orderId, ...extra }),
+      signal: AbortSignal.timeout(20000),
+    });
+    // Edge errors and a static fallback can be HTML, including HTTP 200.
+    // Never treat those responses as validation errors or reset the saved session.
+    if (response.redirected || response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+      throw unavailablePayment();
+    }
+    data = await response.json();
+    if (!data || typeof data !== 'object' || Array.isArray(data) ||
+        (response.ok && (!['ready', 'pending', 'paid'].includes(data.status) || typeof data.orderId !== 'string' || !data.orderId)) ||
+        (!response.ok && (typeof data.error !== 'string' || !data.error))) {
+      throw unavailablePayment();
+    }
+  } catch {
+    throw unavailablePayment();
+  }
   if (!response.ok) {
-    const error = new Error(data.error || 'Payment could not be confirmed. Please retry.');
+    const error = new Error(typeof data.error === 'string' && data.error ? data.error :
+      'Payment service is temporarily unavailable. Your answers are saved. Please retry.');
     Object.assign(error, { status: response.status });
     throw error;
   }

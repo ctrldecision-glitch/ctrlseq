@@ -58,6 +58,23 @@ function json(data: unknown, status = 200, headers: Record<string, string> = {})
     'Referrer-Policy': 'no-referrer',
   } });
 }
+function failure(error: unknown, request: Request) {
+  const status = error instanceof HttpError ? error.status : 503;
+  if (status >= 500) {
+    const path = new URL(request.url).pathname;
+    const route = ['/api/payments/create', '/api/payments/status', '/api/payments/capture', '/api/payments/paypal/webhook'].includes(path)
+      ? path : 'unknown';
+    const ray = request.headers.get('cf-ray') || '';
+    // Correlation only. Never log exception messages, provider responses, bodies,
+    // queries, capabilities, intake answers or credentials.
+    console.error(JSON.stringify({ event: 'payment_api_failure', status, route,
+      ...(/^[a-f0-9]{16,32}(?:-[A-Z]{3})?$/.test(ray) ? { ray } : {}),
+      kind: error instanceof HttpError ? 'service_error' : error instanceof SyntaxError ? 'invalid_json' : 'backend_error' }));
+  }
+  return json({ error: error instanceof HttpError ? error.message :
+    'Your order could not be confirmed. Your answers are saved. Please retry shortly.' }, status,
+    error instanceof HttpError && error.retryAfter ? { 'Retry-After': String(error.retryAfter) } : {});
+}
 async function measured<T>(timings: Timings | undefined, name: string, work: () => Promise<T>) {
   const start = performance.now();
   try { return await work(); }
@@ -662,24 +679,27 @@ async function handleRequest(context: Context) {
     }
     return json({ orderId: order.id, status: 'pending' });
   } catch (error) {
-    if (error instanceof HttpError) return json({ error: error.message }, error.status,
-      error.retryAfter ? { 'Retry-After': String(error.retryAfter) } : {});
-    return json({ error: 'Your order could not be confirmed. Please retry shortly.' }, 503);
+    return failure(error, request);
   }
 }
 
 // Aggregate timings only: no secrets, identifiers, answers, URLs or provider bodies.
 export async function onRequest(context: Context) {
-  const start = performance.now();
-  const timings: Timings = {};
-  const env = { ...context.env, ...(context.env.DB ? { DB: timedDatabase(context.env.DB, timings) } : {}) };
-  const response = await handleRequest({ request: context.request, env, timings,
-    waitUntil: context.waitUntil ? work => context.waitUntil!(work) : undefined });
-  const colo=(context.request as Request & {cf?:{colo?:string}}).cf?.colo;
-  if (colo && /^[A-Z]{3}$/.test(colo)) timings['ingress_'+colo.toLowerCase()]={duration:0,count:1};
-  const metrics = Object.entries(timings).map(([name, metric]) =>
-    `${name};dur=${metric.duration.toFixed(1)};desc="${metric.count} calls"`);
-  metrics.push(`checkout;dur=${(performance.now() - start).toFixed(1)}`);
-  response.headers.set('Server-Timing', metrics.join(', '));
-  return response;
+  try {
+    const start = performance.now();
+    const timings: Timings = {};
+    const env = { ...context.env, ...(context.env.DB ? { DB: timedDatabase(context.env.DB, timings) } : {}) };
+    const response = await handleRequest({ request: context.request, env, timings,
+      waitUntil: context.waitUntil ? work => context.waitUntil!(work) : undefined });
+    const colo=(context.request as Request & {cf?:{colo?:string}}).cf?.colo;
+    if (colo && /^[A-Z]{3}$/.test(colo)) timings['ingress_'+colo.toLowerCase()]={duration:0,count:1};
+    const metrics = Object.entries(timings).map(([name, metric]) =>
+      `${name};dur=${metric.duration.toFixed(1)};desc="${metric.count} calls"`);
+    metrics.push(`checkout;dur=${(performance.now() - start).toFixed(1)}`);
+    response.headers.set('Server-Timing', metrics.join(', '));
+    return response;
+  } catch (error) {
+    // Include setup/instrumentation failures in the API's JSON boundary too.
+    return failure(error, context.request);
+  }
 }

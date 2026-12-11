@@ -86,6 +86,11 @@ try {
         localStorage.setItem('fixtureCreateCalls', String(Number(localStorage.getItem('fixtureCreateCalls') || 0) + 1));
         localStorage.setItem('fixtureLastCreate', JSON.stringify(data));
         if (window.holdCreate) return new Promise(resolve => {window.releaseCreate = () => resolve(Response.json({error:'Interrupted test request'}, {status:502}));});
+        if (mode.startsWith('html-')) return Promise.resolve(new Response('<!DOCTYPE html><title>Cloudflare error or static fallback</title>',
+          {status:Number(mode.slice(5)),headers:{'Content-Type':'text/html; charset=utf-8'}}));
+        if (mode === 'invalid-json') return Promise.resolve(new Response('<!DOCTYPE html>', {headers:{'Content-Type':'application/json'}}));
+        if (mode === 'invalid-error') return Promise.resolve(Response.json({}, {status:400}));
+        if (mode === 'network-error') return Promise.reject(new TypeError('Failed to fetch'));
         if (mode === 'failure') return Promise.resolve(Response.json({error:'Payment service is unavailable. Your answers are saved. Please retry.'}, {status:502}));
         return Promise.resolve(Response.json({orderId:fixtureOrderId, status:paid?'paid':'ready', paypalOrderId:'PAYPALORDER0000001',
           approvalUrl:'https://www.sandbox.paypal.com/checkoutnow?token=PAYPALORDER0000001',amount:12450,currency:'USD'}));
@@ -170,6 +175,17 @@ try {
     await eventually(() => evaluate('document.querySelector("#buyer")?.value === "Smoke audience"').catch(() => false), 'restored answers');
     await evaluate("localStorage.setItem('fixtureMode','failure'); document.querySelector('button').click(); true");
     await eventually(() => evaluate('document.querySelector("[role=alert]")?.textContent.includes("Payment service is unavailable")'), 'failure');
+    const beforeEdgeError = await evaluate('JSON.parse(localStorage.getItem("ctrlseq-intake-payment-v1"))');
+    const opensBeforeEdgeError = checkoutOpens;
+    for (const mode of ['html-200','html-400','html-522','invalid-json','invalid-error','network-error']) {
+      await evaluate(`localStorage.setItem('fixtureMode',${JSON.stringify(mode)}); document.querySelector('button').click(); true`);
+      await eventually(() => evaluate('!document.querySelector("button").disabled && document.querySelector("[role=alert]")?.textContent === "Payment service is temporarily unavailable. Your answers are saved. Please retry."'), mode + ' safe retry');
+      assert.deepEqual(await evaluate('JSON.parse(localStorage.getItem("ctrlseq-intake-payment-v1"))'), beforeEdgeError);
+      assert.equal(await evaluate('document.querySelector("#buyer").value'), 'Smoke audience');
+      assert.equal(await evaluate('document.querySelector("#buyer").readOnly'), true);
+      assert.equal(await evaluate('document.querySelector("[role=status]") === null'), true);
+      assert.equal(checkoutOpens, opensBeforeEdgeError);
+    }
     checkoutAction='return';
     await evaluate("localStorage.setItem('fixtureMode','pending'); document.querySelector('button').click(); true");
     await eventually(() => evaluate('document.querySelector("[role=alert]")?.textContent.includes("confirmation is pending")').catch(()=>false), 'unconfirmed capture');
@@ -193,7 +209,7 @@ try {
       document.querySelector('button').click(); true;
     `);
     await eventually(() => evaluate('document.querySelector("[role=status]")?.textContent.includes("Payment received.")').catch(()=>false), 'successful verified payment');
-    console.log(name + ' passed layout, toggles, Back restoration, cancellation, failure, reload recovery, pending capture, reconnect, and successful verification');
+    console.log(name + ' passed layout, toggles, HTML/invalid JSON/network failure recovery, saved capability/answers, Back, cancellation, pending capture, reconnect, and successful verification');
   }
   for (const [name,width,height] of [['desktop',1440,1000],['mobile',390,844]]) {
     await call('Emulation.setDeviceMetricsOverride', {width,height,deviceScaleFactor:1,mobile:width<768});
